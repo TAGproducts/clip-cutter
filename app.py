@@ -1,0 +1,2028 @@
+#!/usr/bin/env python3
+"""
+Clip Cutter by TAG - mark and cut clips from very large video files on a Mac.
+
+Install (one line, Intel and Apple Silicon):
+
+  python3 -m pip install sounddevice "imageio-ffmpeg==0.4.9; platform_machine=='x86_64'" "imageio-ffmpeg==0.6.0; platform_machine=='arm64'"
+
+Run:
+
+  python3 app.py
+
+imageio-ffmpeg supplies a ready-made ffmpeg, so Homebrew is not needed. If
+ffmpeg is already installed (Homebrew or otherwise), that one is used instead.
+sounddevice is only for hearing audio in the preview; everything else works
+without it.
+
+The video is never loaded into memory: ffmpeg seeks to the requested spot and
+streams small preview frames through a pipe.
+"""
+
+import glob
+import importlib.util
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections import deque
+
+try:
+    import tkinter as tk
+    from tkinter import filedialog, font, messagebox, ttk
+except ImportError:
+    sys.exit("This Python has no tkinter. Install Python from https://www.python.org/downloads/macos/ "
+             "and run this again.")
+
+IS_MAC = sys.platform == "darwin"
+APP_NAME = "Clip Cutter"
+VIDEO_EXTS = ("mp4", "mov", "m4v", "mkv")
+INSTALL_LINE = ("python3 -m pip install sounddevice "
+                "\"imageio-ffmpeg==0.4.9; platform_machine=='x86_64'\" "
+                "\"imageio-ffmpeg==0.6.0; platform_machine=='arm64'\"")
+MIN_CLIP = 0.05
+SAMPLE_RATE = 48000
+
+# Colors from the TAG palette: silver, white, ink, slate and teal
+BG, PANEL, FIELD, LINE = "#E6EBEE", "#F8FAFB", "#FFFFFF", "#C5CFD6"
+TEXT, MUTED, ACCENT, ACCENT_HI = "#20293A", "#566575", "#2D5D73", "#347289"
+TEAL, TINT, WARN = "#418FA2", "#D5E5EA", "#94530A"
+
+
+# ---------------------------------------------------------------- helpers
+
+def find_ffmpeg():
+    """Return the first ffmpeg that actually starts on this machine, or None."""
+    candidates = [shutil.which("ffmpeg"), "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg",
+                  os.path.join(os.path.dirname(os.path.abspath(__file__)), "ffmpeg")]
+    # Locate the bundled binary directly: importing older imageio_ffmpeg
+    # releases fails on Python 3.12+.
+    spec = importlib.util.find_spec("imageio_ffmpeg")
+    if spec and spec.submodule_search_locations:
+        for folder in spec.submodule_search_locations:
+            candidates += sorted(glob.glob(os.path.join(folder, "binaries", "ffmpeg-*")))
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            if not os.access(path, os.X_OK):
+                os.chmod(path, 0o755)
+            if subprocess.run([path, "-version"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=60).returncode == 0:
+                return path
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return None
+
+
+def fmt_time(t, decimals=2):
+    scale = 10 ** decimals
+    units = int(round(max(0.0, t) * scale))
+    secs, frac = divmod(units, scale)
+    out = "%d:%02d:%02d" % (secs // 3600, secs // 60 % 60, secs % 60)
+    return out + (".%0*d" % (decimals, frac) if decimals else "")
+
+
+def parse_time(text):
+    """Accepts 1:02:03.5, 62:03 or 3723.5. Returns seconds or None."""
+    parts = text.strip().split(":")
+    if not 1 <= len(parts) <= 3 or not all(re.match(r"^(\d+\.?\d*|\.\d+)$", p.strip()) for p in parts):
+        return None
+    total = 0.0
+    for p in parts:
+        total = total * 60 + float(p)
+    return total
+
+
+def next_name(name):
+    """Interview_2of30 -> Interview_3of30; Intro_4 -> Intro_5; otherwise ''."""
+    m = re.match(r"^(.*?)(\d+)(\s*of\s*)(\d+)(.*)$", name, re.I)
+    if m:
+        n, total = int(m.group(2)) + 1, int(m.group(4))
+        if n > total:
+            return ""
+        return m.group(1) + str(n).zfill(len(m.group(2))) + m.group(3) + m.group(4) + m.group(5)
+    m = re.match(r"^(.*?)(\d+)$", name)
+    return m.group(1) + str(int(m.group(2)) + 1).zfill(len(m.group(2))) if m else ""
+
+
+def safe_filename(name):
+    name = re.sub(r'[/\\:*?"<>|\x00-\x1f]', "-", name).strip().lstrip(".")
+    return name[:180] or "clip"
+
+
+def human_size(n):
+    return "%.1f GB" % (n / 1e9) if n >= 1e9 else "%.0f MB" % (n / 1e6)
+
+
+class Media:
+    """What we need to know about a file, read from `ffmpeg -i` (no ffprobe)."""
+
+    def __init__(self, ffmpeg, path):
+        res = subprocess.run([ffmpeg, "-nostdin", "-hide_banner", "-i", path], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+        info = res.stderr.decode("utf-8", "replace")
+        dur = re.search(r"^\s*Duration: (\d+):(\d+):(\d+\.\d+)", info, re.M)
+        video = None
+        self.audio = []
+        for m in re.finditer(r"^\s*Stream #0:(\d+)\S*: (Video|Audio): (.*)$", info, re.M):
+            idx, kind, desc = int(m.group(1)), m.group(2), m.group(3)
+            if kind == "Video" and video is None and "attached pic" not in desc:
+                video = desc
+            # "none" = a codec ffmpeg can't identify (e.g. iPhone spatial audio)
+            elif kind == "Audio" and not desc.startswith("none"):
+                self.audio.append(idx)
+        if not dur or video is None:
+            lines = [l for l in info.strip().splitlines() if "At least one output" not in l]
+            raise ValueError(lines[-1].strip() if lines else "No video found in this file.")
+        self.path = path
+        self.duration = int(dur.group(1)) * 3600 + int(dur.group(2)) * 60 + float(dur.group(3))
+        fps = re.search(r"([\d.]+)(k?) fps", video) or re.search(r"([\d.]+)(k?) tbr", video)
+        self.fps = float(fps.group(1)) * (1000 if fps.group(2) else 1) if fps else 30.0
+        if not 1 <= self.fps <= 480:
+            self.fps = 30.0
+        size = re.search(r"\b(\d{2,5})x(\d{2,5})\b", video)
+        self.width, self.height = (int(size.group(1)), int(size.group(2))) if size else (0, 0)
+        self.heavy = video.startswith("hevc") or max(self.width, self.height) > 2000
+        self.bytes = os.path.getsize(path)
+
+
+# Shrink presets: total kilobits per second allowed, x264 quality target, audio kbps per track
+SHRINK = {"best": (5000, 17, 192), "good": (3300, 20, 192), "preview": (800, 26, 96)}
+
+
+class Shrink:
+    """Settings for making small copies. Quality-based, with a hard ceiling that keeps files under max_mb."""
+
+    def __init__(self, media, quality="best", height=1080, fast=False, max_mb=400.0):
+        self.media, self.height, self.fast, self.max_mb = media, height, fast, max_mb
+        self.total, self.crf, self.audio = SHRINK[quality]
+        tracks = len(media.audio)
+        self.total += self.audio * max(0, tracks - 1)
+        # Steady standard frame rate, 30 at most: easier to edit, half the work for 60 fps sources.
+        fps = media.fps / 2 if 47 <= media.fps <= 61 else media.fps
+        near = [(f, t) for f, t in ((23.976, "24000/1001"), (24, "24"), (25, "25"),
+                                    (29.97, "30000/1001"), (30, "30")) if abs(f - fps) < 0.02]
+        self.fps = near[0][1] if near else "30"
+
+    def max_length(self):
+        return self.max_mb * 0.95 * 8000 / self.total
+
+    def kbps(self, length):
+        """Total rate for a file of this length that still fits the limit."""
+        return min(self.total, self.max_mb * 0.95 * 8000 / length)
+
+    def sections(self):
+        """(count, how far each cut may move to reach a pause)"""
+        d, most = self.media.duration, self.max_length()
+        if d <= most:
+            return 1, 0.0
+        slack = min(15.0, most * 0.1)
+        return int(-(-d // (most - 2 * slack))), slack
+
+    def arguments(self, length, fast):
+        video = max(150, int(self.kbps(length) - self.audio * len(self.media.audio)))
+        if self.height:
+            h = self.height
+            size = ("scale=w='if(gt(iw,ih),-2,trunc(min(%d,iw)/2)*2)':h='if(gt(iw,ih),trunc(min(%d,ih)/2)*2,-2)'"
+                    % (h, h))
+        else:
+            size = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+        args = ["-vf", "fps=%s:start_time=0,%s" % (self.fps, size), "-pix_fmt", "yuv420p"]
+        if fast:
+            args += ["-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "%dk" % (video * 0.93)]
+        else:
+            args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(self.crf),
+                     "-maxrate", "%dk" % video, "-bufsize", "%dk" % (video * 4)]
+        return args + ["-g", "60", "-c:a", "aac", "-b:a", "%dk" % self.audio, "-movflags", "+faststart"]
+
+
+def find_pause(ffmpeg, media, target, slack):
+    """Middle of the longest quiet moment within `slack` seconds of target, else target."""
+    if not media.audio or slack <= 0:
+        return target
+    begin = max(0.0, target - slack)
+    for level in (-40, -32, -26):
+        cmd = [ffmpeg, "-nostdin", "-hide_banner", "-ss", "%.3f" % begin, "-i", media.path, "-t", "%.3f" % (2 * slack),
+               "-map", "0:%d" % media.audio[0], "-af", "silencedetect=noise=%ddB:d=0.25" % level, "-f", "null", "-"]
+        try:
+            log = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                 timeout=120).stderr.decode("utf-8", "replace")
+        except (OSError, subprocess.TimeoutExpired):
+            return target
+        found = re.findall(r"silence_end: ([\d.]+) \| silence_duration: ([\d.]+)", log)
+        if found:
+            end, length = max(((float(a), float(b)) for a, b in found), key=lambda x: x[1])
+            return min(max(begin + end - length / 2, target - slack), target + slack)
+    return target
+
+
+def time_left(seconds):
+    if seconds < 90:
+        return "about a minute left"
+    if seconds < 5400:
+        return "about %d min left" % round(seconds / 60)
+    return "about %.1f hours left" % (seconds / 3600)
+
+
+class Clip:
+    def __init__(self, name, start, end, max_mb=None):
+        self.name, self.start, self.end, self.status = name, start, end, ""
+        self.max_mb = max_mb                 # size limit to check after export, if any
+
+
+def split_points(duration, length):
+    """Back-to-back (start, end) pieces; a leftover under a second joins the last piece."""
+    count = max(1, int(duration // length) + (duration % length >= 1.0))
+    return [(i * length, duration if i == count - 1 else (i + 1) * length) for i in range(count)]
+
+
+# ---------------------------------------------------------------- preview
+
+def scale_filter(size):
+    w, h = size
+    return ("scale=%d:%d:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
+            "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black,setsar=1" % (w, h, w, h))
+
+
+def kill(proc):
+    if proc is not None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+class StillGrabber:
+    """Fetches single frames in the background; only the newest request matters."""
+
+    def __init__(self, ffmpeg):
+        self.ffmpeg = ffmpeg
+        self.cond = threading.Condition()
+        self.request = None
+        self.serial = 0
+        self.results = queue.Queue()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def ask(self, media, t, size, exact=True):
+        with self.cond:
+            self.serial += 1
+            self.request = (self.serial, media, t, size, exact)
+            self.cond.notify()
+
+    def cancel(self):
+        with self.cond:
+            self.serial += 1
+            self.request = None
+
+    def _grab(self, media, t, size, exact):
+        # Aim a quarter frame early so rounding never skips the wanted frame.
+        cmd = [self.ffmpeg, "-nostdin", "-v", "error"] + ([] if exact else ["-noaccurate_seek"])
+        cmd += ["-ss", "%.6f" % max(0.0, t - 0.25 / media.fps), "-i", media.path, "-map", "0:V:0",
+                "-frames:v", "1", "-vf", "setpts=PTS-STARTPTS," + scale_filter(size), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+        try:
+            out = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, timeout=60).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return out if len(out) == size[0] * size[1] * 3 else None
+
+    def _run(self):
+        while True:
+            with self.cond:
+                while self.request is None:
+                    self.cond.wait()
+                serial, media, t, size, exact = self.request
+                self.request = None
+            data = None
+            for back in (0, 0.25, 1.0):      # the last moments of a file may hold no frame
+                data = self._grab(media, max(0.0, t - back), size, exact)
+                if data or self.request is not None:
+                    break
+            self.results.put((serial, size, data))
+
+
+class Playback:
+    """One run of playback: an ffmpeg pipe for pictures, another for sound."""
+
+    def __init__(self, ffmpeg, media, start, size, volume=True):
+        self.ffmpeg, self.media, self.start, self.size = ffmpeg, media, start, size
+        self.fps = min(media.fps, 30.0)
+        self.stop_flag = threading.Event()
+        self.lock = threading.Lock()
+        self.video_ready = threading.Event()
+        self.audio_ready = threading.Event()
+        self.t0 = None                       # monotonic time at which position == start
+        self.sound_error = None
+        self.audio_proc = None
+        self.video = None
+        self.use_hw = IS_MAC and media.heavy
+        self.last_restart = 0.0
+        self._start_video(start)
+        if volume and media.audio:
+            threading.Thread(target=self._audio_loop, daemon=True).start()
+        else:
+            self.audio_ready.set()
+
+    # -- clock
+    def running(self):
+        """Starts the clock as soon as both picture and sound have data."""
+        if self.t0 is None and self.video_ready.is_set() and self.audio_ready.is_set():
+            self.t0 = time.monotonic()
+        return self.t0 is not None
+
+    def position(self):
+        return self.start if self.t0 is None else max(self.start, self.start + time.monotonic() - self.t0)
+
+    # -- picture
+    def _start_video(self, at):
+        v = {"at": at, "frames": queue.Queue(maxsize=8), "done": False, "proc": None, "dead": False}
+        self.video = v
+        threading.Thread(target=self._video_loop, args=(v,), daemon=True).start()
+
+    def _video_loop(self, v):
+        nbytes = self.size[0] * self.size[1] * 3
+        index = 0
+        for hw in ([True, False] if self.use_hw else [False]):
+            cmd = [self.ffmpeg, "-nostdin", "-v", "error"] + (["-hwaccel", "videotoolbox"] if hw else [])
+            cmd += ["-ss", "%.6f" % v["at"], "-i", self.media.path, "-map", "0:V:0",
+                    "-vf", "fps=%.5f:start_time=0,%s" % (self.fps, scale_filter(self.size)),
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+            with self.lock:
+                if self.stop_flag.is_set() or v["dead"]:
+                    return
+                try:
+                    proc = v["proc"] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                                        stderr=subprocess.DEVNULL, bufsize=1 << 20)
+                except OSError:
+                    break
+            while not (self.stop_flag.is_set() or v["dead"]):
+                data = proc.stdout.read(nbytes)
+                if len(data) < nbytes:
+                    break
+                item = (v["at"] + index / self.fps, data)
+                index += 1
+                while not (self.stop_flag.is_set() or v["dead"]):
+                    try:
+                        v["frames"].put(item, timeout=0.1)
+                        self.video_ready.set()
+                        break
+                    except queue.Full:
+                        pass
+            kill(proc)
+            proc.stdout.close()
+            proc.wait()
+            if index:
+                break
+            self.use_hw = False              # hardware decoding gave nothing: use software
+        v["done"] = True
+        self.video_ready.set()
+
+    def next_frame(self):
+        """Newest frame that is due now as (time, rgb), or None."""
+        v, pos, due = self.video, self.position(), None
+        while True:
+            try:
+                head = v["frames"].queue[0]
+            except IndexError:
+                break
+            if head[0] > pos + 0.005:
+                break
+            due = v["frames"].get_nowait()
+        # A slow Mac can't always decode in real time: jump the picture ahead
+        # so it stays with the sound.
+        now = time.monotonic()
+        if due and pos - due[0] > 1.0 and not v["done"] and now - self.last_restart > 2.0:
+            self.last_restart = now
+            with self.lock:
+                v["dead"] = True
+                kill(v["proc"])
+            self._start_video(min(pos + 0.7, max(self.start, self.media.duration - 0.2)))
+        return due
+
+    def finished(self):
+        return self.video["done"] and self.video["frames"].empty()
+
+    # -- sound
+    def _open_stream(self):
+        import sounddevice as sd
+        args = dict(samplerate=SAMPLE_RATE, channels=2, dtype="int16", latency=0.12)
+        try:
+            stream = sd.RawOutputStream(**args)
+        except Exception:                    # e.g. headphones were unplugged: rescan devices
+            sd._terminate()
+            sd._initialize()
+            stream = sd.RawOutputStream(**args)
+        stream.start()
+        return stream
+
+    def _audio_loop(self):
+        stream = proc = None
+        try:
+            stream = self._open_stream()
+            cmd = [self.ffmpeg, "-nostdin", "-v", "error", "-ss", "%.6f" % self.start, "-i", self.media.path,
+                   "-map", "0:%d" % self.media.audio[0], "-af", "aresample=async=1:first_pts=0",
+                   "-f", "s16le", "-ac", "2", "-ar", str(SAMPLE_RATE), "pipe:1"]
+            with self.lock:
+                if self.stop_flag.is_set():
+                    return
+                proc = self.audio_proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                                          stderr=subprocess.DEVNULL)
+            chunk = 1920 * 4                 # 40 ms
+            data = proc.stdout.read(chunk)
+            self.audio_ready.set()
+            while self.t0 is None and not self.stop_flag.is_set():
+                time.sleep(0.003)
+            written = 0
+            while data and not self.stop_flag.is_set():
+                stream.write(data[:len(data) // 4 * 4])
+                written += len(data) // 4
+                if written > SAMPLE_RATE // 4:
+                    # Sound is the master clock; nudge the picture clock to it.
+                    heard = written / SAMPLE_RATE - float(stream.latency)
+                    error = (time.monotonic() - self.t0) - heard
+                    if abs(error) > 0.06:
+                        self.t0 += error
+                data = proc.stdout.read(chunk)
+            if not self.stop_flag.is_set():
+                stream.stop()                # let the tail play out
+        except Exception as e:
+            self.sound_error = str(e) or type(e).__name__
+        finally:
+            self.audio_ready.set()
+            kill(proc)
+            if proc is not None:
+                proc.stdout.close()
+                proc.wait()
+            if stream is not None:
+                try:
+                    stream.abort()
+                    stream.close()
+                except Exception:
+                    pass
+
+    def stop(self):
+        with self.lock:
+            self.stop_flag.set()
+            kill(self.video["proc"])
+            kill(self.audio_proc)
+
+
+# ---------------------------------------------------------------- export
+
+class Exporter(threading.Thread):
+    """Cuts clips one after another and reports through self.events."""
+
+    def __init__(self, ffmpeg, media, jobs, exact, shrink=None):
+        super().__init__(daemon=True)
+        self.ffmpeg, self.media, self.jobs, self.exact = ffmpeg, media, jobs, exact
+        self.shrink = shrink
+        self.fast = bool(shrink and shrink.fast)
+        self.events = queue.Queue()
+        self.cancelled = threading.Event()
+        self.proc = None
+
+    def command(self, start, length, out):
+        cmd = [self.ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-y", "-ss", "%.6f" % start,
+               "-i", self.media.path, "-t", "%.6f" % length, "-map", "0:V:0"]
+        for idx in self.media.audio:
+            cmd += ["-map", "0:%d" % idx]
+        if self.shrink:
+            cmd += self.shrink.arguments(length, self.fast)
+        elif self.exact:
+            cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "256k"]
+        else:
+            cmd += ["-c", "copy"]
+        return cmd + ["-progress", "pipe:1", "-nostats", out]
+
+    def run(self):
+        for clip, start, end, out in self.jobs:
+            if self.cancelled.is_set():
+                break
+            self.events.put(("progress", clip, 0.0))
+            folder, base = os.path.split(out)
+            part = os.path.join(folder, ".partial-%d-%s" % (os.getpid(), base))
+            error = self._cut(clip, start, end - start, part)
+            if error and self.fast and not self.cancelled.is_set():
+                self.fast = False            # the video chip refused: use the slower encoder
+                error = self._cut(clip, start, end - start, part)
+            if not error and not self.cancelled.is_set():
+                try:
+                    os.replace(part, out)
+                except OSError as e:
+                    error = str(e)
+            if os.path.exists(part):
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+            if self.cancelled.is_set():
+                self.events.put(("cancelled", clip, None))
+                break
+            self.events.put(("failed", clip, error) if error else ("done", clip, out))
+        self.events.put(("finished", None, None))
+
+    def _cut(self, clip, start, length, part):
+        tail = deque(maxlen=4)
+        try:
+            self.proc = subprocess.Popen(self.command(start, length, part), stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            if self.cancelled.is_set():
+                kill(self.proc)
+            for raw in self.proc.stdout:
+                line = raw.decode("utf-8", "replace").strip()
+                m = re.match(r"out_time=(-?)(\d+):(\d+):([\d.]+)", line)
+                if m and not m.group(1):
+                    t = int(m.group(2)) * 3600 + int(m.group(3)) * 60 + float(m.group(4))
+                    self.events.put(("progress", clip, min(0.99, t / length)))
+                elif line and not re.match(r"^\w+=", line):
+                    tail.append(line)
+            self.proc.stdout.close()
+            code = self.proc.wait()
+        except OSError as e:
+            return str(e)
+        if code:
+            return "\n".join(tail) or "ffmpeg stopped with code %d" % code
+        if not os.path.exists(part) or os.path.getsize(part) == 0:
+            return "ffmpeg produced no output"
+        return None
+
+    def cancel(self):
+        self.cancelled.set()
+        kill(self.proc)
+
+
+# ---------------------------------------------------------------- controls
+
+def rounded(canvas, x0, y0, x1, y1, radius, **kw):
+    r = min(radius, (x1 - x0) / 2, (y1 - y0) / 2)
+    pts = []
+    for x, y, dx, dy in ((x0, y0, 1, 1), (x1, y0, -1, 1), (x1, y1, -1, -1), (x0, y1, 1, -1)):
+        corner = [(x, y + dy * r), (x, y), (x + dx * r, y)]
+        if dx * dy < 0:
+            corner.reverse()
+        pts += [corner[0]] + corner + [corner[-1]]
+    return canvas.create_polygon([v for p in pts for v in p], smooth=True, **kw)
+
+
+class Button(tk.Canvas):
+    """Rounded button that looks the same on every Mac. kind: primary, plain or quiet."""
+
+    def __init__(self, parent, text, command, fnt, kind="plain", pad=13):
+        self.text, self.command, self.kind, self.pad = text, command, kind, pad
+        self.font = font.Font(font=fnt)
+        self.enabled, self.over = True, False
+        super().__init__(parent, bg=parent["bg"], highlightthickness=0, bd=0, takefocus=0,
+                         width=self._wanted(), height=self.font.metrics("linespace") + (8 if kind == "quiet" else 14))
+        self.bind("<Configure>", lambda e: self.draw())
+        self.bind("<Enter>", lambda e: self._hover(True))
+        self.bind("<Leave>", lambda e: self._hover(False))
+        self.bind("<ButtonRelease-1>", self._release)
+
+    def _wanted(self):
+        return self.font.measure(self.text) + 2 * self.pad
+
+    def _hover(self, over):
+        self.over = over
+        self.draw()
+
+    def _release(self, e):
+        if self.enabled and 0 <= e.x < self.winfo_width() and 0 <= e.y < self.winfo_height():
+            self.command()
+
+    def set_text(self, text):
+        if text != self.text:
+            self.text = text
+            self.configure(width=self._wanted())
+            self.draw()
+
+    def enable(self, yes):
+        if bool(yes) != self.enabled:
+            self.enabled = bool(yes)
+            self.draw()
+
+    def draw(self):
+        if not self.winfo_exists():
+            return
+        self.delete("all")
+        w, h, hot = self.winfo_width(), self.winfo_height(), self.over and self.enabled
+        if self.kind == "primary":
+            fill, edge, ink = (ACCENT_HI if hot else ACCENT), "", "white"
+            if not self.enabled:
+                fill, ink = "#D3DBE0", "#7A8793"
+        elif self.kind == "plain":
+            fill, edge, ink = (TINT if hot else FIELD), LINE, TEXT if self.enabled else "#93A0AB"
+        else:
+            fill, edge, ink = (TINT if hot else self["bg"]), "", ACCENT if self.enabled else "#93A0AB"
+        rounded(self, 1, 1, w - 2, h - 2, 7, fill=fill, outline=edge)
+        self.create_text(w / 2, h / 2, text=self.text, fill=ink, font=self.font)
+        self.configure(cursor="hand2" if self.enabled else "")
+
+
+class PlayButton(tk.Canvas):
+    def __init__(self, parent, command, size=50):
+        super().__init__(parent, width=size, height=size, bg=parent["bg"], highlightthickness=0, bd=0, takefocus=0)
+        self.size, self.playing, self.enabled, self.over = size, False, True, False
+        self.bind("<Enter>", lambda e: self.set(over=True))
+        self.bind("<Leave>", lambda e: self.set(over=False))
+        self.bind("<ButtonRelease-1>", lambda e: self.enabled and command())
+        self.set()
+
+    def set(self, **kw):
+        self.__dict__.update(kw)
+        n = self.size
+        self.delete("all")
+        fill = "#C3CDD4" if not self.enabled else ACCENT_HI if self.over else ACCENT
+        self.create_oval(1, 1, n - 2, n - 2, fill=fill, outline="")
+        if self.playing:
+            for x in (0.37, 0.54):
+                self.create_rectangle(n * x, n * 0.33, n * (x + 0.09), n * 0.67, fill="white", outline="")
+        else:
+            self.create_polygon(n * 0.40, n * 0.30, n * 0.40, n * 0.70, n * 0.72, n * 0.50, fill="white", outline="")
+
+
+class Segments(tk.Frame):
+    """A row of choices where one is picked. choices: (label, value, available)"""
+
+    def __init__(self, parent, var, choices, fnt, stretch=False):
+        super().__init__(parent, bg=LINE, padx=1, pady=1)
+        self.var, self.items = var, []
+        for i, (text, value, ok) in enumerate(choices):
+            lab = tk.Label(self, text=text, font=fnt, padx=12, pady=5, bd=0)
+            lab.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 1, 0))
+            if stretch:
+                self.columnconfigure(i, weight=1, uniform="s")
+            if ok:
+                lab.bind("<Button-1>", lambda e, v=value: var.set(v))
+                lab.configure(cursor="hand2")
+            self.items.append((lab, value, ok))
+        trace = var.trace_add("write", lambda *_: self.draw())
+        self.bind("<Destroy>", lambda e: e.widget is self and var.trace_remove("write", trace))
+        self.draw()
+
+    def draw(self):
+        for lab, value, ok in self.items:
+            on = self.var.get() == value
+            lab.configure(bg=ACCENT if on else FIELD, fg="white" if on else TEXT if ok else "#93A0AB")
+
+
+# ---------------------------------------------------------------- window
+
+class App:
+    def __init__(self, root, ffmpeg):
+        self.root, self.ffmpeg = root, ffmpeg
+        self.media = None
+        self.clips = []
+        self.editing = None                  # the Clip whose values are in the fields
+        self.pos = 0.0
+        self.mark_in = self.mark_out = None
+        self.play = None
+        self.play_end = None
+        self.exporter = None
+        self.awake = None
+        self.export_limit = None
+        self.export_results = []
+        self.project_path = None
+        self.dirty = False
+        self.photo = None
+        self.photo_size = None
+        self.resize_job = None
+        self.drag_resume = None
+        self.sound_warned = False
+        self.stills = StillGrabber(ffmpeg)
+        self.export_folder = None
+        self._style()
+        self.name_font = font.Font(font=self.f_small)
+        self._build()
+        self._bind()
+        self._refresh()
+        self._tick()
+
+    # -- look
+    def _style(self):
+        self.root.configure(bg=BG)
+        fam = font.nametofont("TkDefaultFont").actual("family")
+        mono = "Menlo" if IS_MAC else "DejaVu Sans Mono"
+        n = 13 if IS_MAC else 10
+        self.f, self.f_small, self.f_bold = (fam, n), (fam, n - 2), (fam, n, "bold")
+        self.f_title = (fam, n + 2, "bold")
+        self.f_code, self.f_time = (mono, n), (mono, n + 9)   # fixed-width so running times don't jitter
+        s = ttk.Style(self.root)
+        s.theme_use("clam")
+        s.configure(".", background=PANEL, foreground=TEXT, font=self.f, bordercolor=LINE,
+                    darkcolor=PANEL, lightcolor=PANEL, troughcolor=BG, focuscolor=PANEL)
+        s.configure("TEntry", fieldbackground=FIELD, foreground=TEXT, insertcolor=TEXT, padding=6,
+                    bordercolor=LINE, lightcolor=FIELD, selectbackground=TEAL, selectforeground="white")
+        s.map("TEntry", bordercolor=[("focus", TEAL)], lightcolor=[("focus", TEAL)])
+        s.configure("Treeview", background=FIELD, fieldbackground=FIELD, foreground=TEXT, rowheight=30,
+                    bordercolor=LINE, lightcolor=FIELD, darkcolor=FIELD)
+        s.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+        s.map("Treeview", background=[("selected", TINT)], foreground=[("selected", TEXT)])
+        s.configure("Treeview.Heading", background=PANEL, foreground=MUTED, font=self.f_small, relief="flat",
+                    padding=(4, 4))
+        s.map("Treeview.Heading", background=[("active", PANEL)])
+        s.configure("Vertical.TScrollbar", background=LINE, troughcolor=FIELD, arrowcolor=MUTED, bordercolor=FIELD,
+                    gripcount=0)
+        s.map("Vertical.TScrollbar", background=[("disabled", FIELD), ("active", MUTED)],
+              arrowcolor=[("disabled", FIELD)])
+        s.configure("Horizontal.TProgressbar", background=TEAL, troughcolor="#DCE3E7", bordercolor=PANEL,
+                    lightcolor=TEAL, darkcolor=TEAL, thickness=7)
+
+    def _label(self, parent, text="", fg=MUTED, fnt=None, **kw):
+        return tk.Label(parent, text=text, bg=parent["bg"], fg=fg, font=fnt or self.f, **kw)
+
+    def _button(self, parent, text, cmd, kind="plain"):
+        return Button(parent, text, cmd, self.f_bold if kind == "primary" else self.f, kind,
+                      pad=8 if kind == "quiet" else 13)
+
+    def _build(self):
+        r = self.root
+        self.images = [tk.PhotoImage(data=LOGO_PNG), tk.PhotoImage(data=ICON_PNG)]
+        try:
+            r.iconphoto(True, self.images[1])
+        except tk.TclError:
+            pass
+
+        bar = tk.Frame(r, bg=BG)
+        bar.pack(fill="x", padx=18, pady=(14, 12))
+        tk.Label(bar, image=self.images[0], bg=BG, bd=0).pack(side="left")
+        self.b_open = self._button(bar, "Open video…", self.open_video)
+        self.b_open.pack(side="right", padx=(8, 0))
+        self._button(bar, "Load clip list…", self.load_project).pack(side="right", padx=(8, 0))
+        self.b_save = self._button(bar, "Save clip list", self.save_project)
+        self.b_save.pack(side="right", padx=(8, 0))
+        names = tk.Frame(bar, bg=BG)
+        names.pack(side="left", fill="x", expand=True, padx=(22, 0))
+        self.l_file = self._label(names, fg=TEXT, fnt=self.f_title, anchor="w", width=1)
+        self.l_file.pack(fill="x")
+        self.l_info = self._label(names, fnt=self.f_small, anchor="w", width=1)
+        self.l_info.pack(fill="x")
+
+        # right: mark a clip, the list, export
+        right = tk.Frame(r, bg=PANEL, width=400, highlightthickness=1, highlightbackground=LINE)
+        right.pack(side="right", fill="y", padx=(0, 18), pady=(0, 18))
+        right.pack_propagate(False)
+        ed = tk.Frame(right, bg=PANEL)
+        ed.pack(fill="x", padx=16, pady=(14, 0))
+        ed.columnconfigure((0, 1), weight=1, uniform="half")
+        head = tk.Frame(ed, bg=PANEL)
+        head.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        self.b_done = self._button(head, "Done", self.deselect, "quiet")
+        self.l_length = self._label(head, fnt=self.f_small)
+        self.l_length.pack(side="right")
+        self.l_mode = self._label(head, fg=TEXT, fnt=self.f_title, anchor="w", width=1)
+        self.l_mode.pack(side="left", fill="x", expand=True)
+        self.v_in, self.v_out, self.v_name, self.v_goto = (tk.StringVar() for _ in range(4))
+        for col, (var, txt, cmd) in enumerate(((self.v_in, "Set in", self.set_in),
+                                               (self.v_out, "Set out", self.set_out))):
+            cell = tk.Frame(ed, bg=PANEL)
+            cell.grid(row=1, column=col, sticky="ew", padx=(0, 5) if col == 0 else (5, 0))
+            self._button(cell, txt, cmd).pack(side="left", padx=(0, 6))
+            e = ttk.Entry(cell, textvariable=var, font=self.f_code, width=8)
+            e.pack(side="left", fill="x", expand=True)
+            e.bind("<FocusOut>", lambda ev: self.read_marks(quiet=True))
+        row = tk.Frame(ed, bg=PANEL)
+        row.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self._label(row, "Name").pack(side="left", padx=(0, 10))
+        self.e_name = ttk.Entry(row, textvariable=self.v_name, font=self.f)
+        self.e_name.pack(side="left", fill="x", expand=True)
+        row = tk.Frame(ed, bg=PANEL)
+        row.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.b_update = self._button(row, "Save changes", self.update_clip, "primary")
+        self.b_add = self._button(row, "Add clip", self.add_clip, "primary")
+        self.b_add_new = self._button(row, "Add as new", self.add_clip)
+
+        foot = tk.Frame(right, bg=PANEL)
+        foot.pack(side="bottom", fill="x", padx=16, pady=(0, 16))
+        foot.columnconfigure(0, weight=1)
+        self.v_exact = tk.BooleanVar(value=False)
+        Segments(foot, self.v_exact, [("Lossless, fast", False, True), ("Exact, slower", True, True)], self.f,
+                 stretch=True).grid(row=0, column=0, sticky="ew")
+        self.l_exact = self._label(foot, fnt=self.f_small, anchor="w", justify="left", wraplength=362)
+        self.l_exact.grid(row=1, column=0, sticky="ew", pady=(5, 10))
+        self.v_exact.trace_add("write", lambda *_: self.explain_export())
+        self.explain_export()
+        row = tk.Frame(foot, bg=PANEL)
+        row.grid(row=2, column=0, sticky="ew")
+        self.b_shrink = self._button(row, "Shrink…", self.shrink_dialog)
+        self.b_shrink.pack(side="right", padx=(8, 0))
+        self.b_export = self._button(row, "Export all", self.export_all, "primary")
+        self.b_export.pack(side="left", fill="x", expand=True)
+        self.bar = ttk.Progressbar(foot, maximum=1.0)
+        self.bar.grid(row=3, column=0, sticky="ew", pady=(12, 0))
+        self.bar.grid_remove()
+        row = tk.Frame(foot, bg=PANEL)
+        row.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        self.b_reveal = self._button(row, "Show files", self.reveal, "quiet")
+        self.l_status = self._label(row, fnt=self.f_small, anchor="nw", justify="left", wraplength=270, height=2)
+        self.l_status.pack(side="left", fill="x", expand=True)
+
+        head = tk.Frame(right, bg=PANEL)
+        head.pack(fill="x", padx=16, pady=(20, 6))
+        self._label(head, "Clips", fg=TEXT, fnt=self.f_title).pack(side="left")
+        self.l_total = self._label(head, fnt=self.f_small)
+        self.l_total.pack(side="left", padx=(8, 0), pady=(2, 0))
+        self.b_split = self._button(head, "Split evenly…", self.split_dialog, "quiet")
+        self.b_split.pack(side="right")
+        self.b_delete = self._button(head, "Delete", self.delete_clip, "quiet")
+        self.b_delete.pack(side="right")
+        lst = tk.Frame(right, bg=FIELD, highlightthickness=1, highlightbackground=LINE)
+        lst.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+        self.tree = ttk.Treeview(lst, columns=("name", "in", "len", "status"), show="headings",
+                                 selectmode="browse", height=3)
+        for col, txt, w, anchor in (("name", "Name", 134, "w"), ("in", "Starts", 74, "e"),
+                                    ("len", "Length", 70, "e"), ("status", "Export", 66, "e")):
+            self.tree.heading(col, text=txt, anchor=anchor)
+            self.tree.column(col, width=w, minwidth=40, anchor=anchor, stretch=(col == "name"))
+        sb = ttk.Scrollbar(lst, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.l_empty = tk.Label(lst, bg=FIELD, fg=MUTED, font=self.f_small, justify="center")
+
+        # left: picture, timeline, transport
+        left = tk.Frame(r, bg=BG)
+        left.pack(side="left", fill="both", expand=True, padx=18, pady=(0, 18))
+        keys = tk.Frame(left, bg=BG)
+        keys.pack(side="bottom", pady=(12, 0))
+        for caps, text in ((("space",), "play"), (("←", "→"), "1 sec"), (("shift", "←", "→"), "10 sec"),
+                           ((",", "."), "frame"), (("I",), "in"), (("O",), "out"), (("return",), "add")):
+            for c in caps:
+                tk.Label(keys, text=c, bg=FIELD, fg=TEXT, font=self.f_small, padx=5, pady=0, highlightthickness=1,
+                         highlightbackground=LINE).pack(side="left", padx=(0, 2))
+            self._label(keys, text, fnt=self.f_small).pack(side="left", padx=(2, 12))
+        ctl = tk.Frame(left, bg=BG)
+        ctl.pack(side="bottom", fill="x", pady=(4, 0))
+        ctl.columnconfigure((0, 2), weight=1, uniform="side")
+        times = tk.Frame(ctl, bg=BG)
+        times.grid(row=0, column=0, sticky="w")
+        self.l_pos = self._label(times, fg=TEXT, fnt=self.f_time, anchor="w")
+        self.l_pos.pack(anchor="w")
+        self.l_dur = self._label(times, fnt=self.f_small, anchor="w")
+        self.l_dur.pack(anchor="w", padx=2)
+        mid = tk.Frame(ctl, bg=BG)
+        mid.grid(row=0, column=1)
+        self.b_play = PlayButton(mid, self.toggle_play)
+        self.skips = []
+        for item in (-10, -1, None, 1, 10):
+            if item is None:
+                self.b_play.pack(side="left", padx=8)
+                continue
+            b = self._button(mid, "%s%ds" % ("+" if item > 0 else "−", abs(item)),
+                             lambda d=item: self.seek(self.pos + d), "quiet")
+            b.pack(side="left")
+            self.skips.append(b)
+        jump = tk.Frame(ctl, bg=BG)
+        jump.grid(row=0, column=2, sticky="e")
+        self._label(jump, "Go to").pack(side="left", padx=(0, 6))
+        self.e_goto = ttk.Entry(jump, textvariable=self.v_goto, width=9, font=self.f_code)
+        self.e_goto.pack(side="left")
+        self.timeline = tk.Canvas(left, height=62, bg=BG, highlightthickness=0, cursor="hand2")
+        self.timeline.pack(side="bottom", fill="x", pady=(10, 0))
+        self.hover = None
+        self.canvas = tk.Canvas(left, bg="black", highlightthickness=0, width=600, height=300)
+        self.canvas.pack(fill="both", expand=True)
+        self.c_img = self.canvas.create_image(0, 0, anchor="center")
+        self.welcome = tk.Frame(self.canvas, bg="black")
+        tk.Label(self.welcome, text="Cut clips from big videos", bg="black", fg="white",
+                 font=(self.f[0], self.f[1] + 9, "bold")).pack()
+        tk.Label(self.welcome, text="Opens .mp4, .mov, .m4v and .mkv files of any size.\nYour original is never changed.",
+                 bg="black", fg="#B4C0C9", font=self.f, justify="center").pack(pady=(8, 18))
+        self._button(self.welcome, "Open video…", self.open_video, "primary").pack()
+        self.c_msg = self.canvas.create_window(0, 0, window=self.welcome)
+
+        menu = tk.Menu(r)
+        fm = tk.Menu(menu, tearoff=0)
+        acc = "Command-" if IS_MAC else "Ctrl+"
+        fm.add_command(label="Open Video…", command=self.open_video, accelerator=acc + "O")
+        fm.add_command(label="Load Clip List…", command=self.load_project, accelerator=acc + "L")
+        fm.add_command(label="Save Clip List", command=self.save_project, accelerator=acc + "S")
+        fm.add_command(label="Save Clip List As…", command=lambda: self.save_project(ask=True))
+        menu.add_cascade(label="File", menu=fm)
+        if IS_MAC:
+            r.configure(menu=menu)
+
+    def explain_export(self):
+        self.l_exact.configure(text="Re-encodes each clip, so nothing from before the clip is in the file."
+                               if self.v_exact.get() else
+                               "No quality loss. A file can hold a few hidden seconds from before the clip.")
+
+    def reveal(self):
+        try:
+            subprocess.Popen(["open" if IS_MAC else "xdg-open", self.export_folder])
+        except OSError:
+            pass
+
+    def _bind(self):
+        r = self.root
+        mod = "Command" if IS_MAC else "Control"
+        for key, fn in (("o", self.open_video), ("l", self.load_project), ("s", self.save_project)):
+            r.bind("<%s-%s>" % (mod, key), lambda e, fn=fn: (fn(), "break")[1])
+        r.bind("<Key>", self.on_key)
+        self.e_goto.bind("<Return>", lambda e: (self.goto(), "break")[1])
+        self.canvas.bind("<Button-1>", lambda e: (self.canvas.focus_set(), self.toggle_play()))
+        self.canvas.bind("<Configure>", self.on_resize)
+        self.timeline.bind("<Configure>", lambda e: self.draw_timeline())
+        self.timeline.bind("<Button-1>", self.drag_start)
+        self.timeline.bind("<B1-Motion>", self.drag_move)
+        self.timeline.bind("<ButtonRelease-1>", self.drag_end)
+        self.timeline.bind("<Motion>", lambda e: self.draw_hover(e.x))
+        self.timeline.bind("<Leave>", lambda e: self.draw_hover(None))
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        self.tree.bind("<ButtonRelease-1>", self.on_clip_click)
+        r.protocol("WM_DELETE_WINDOW", self.quit)
+        if IS_MAC:
+            r.createcommand("::tk::mac::Quit", self.quit)
+
+    def on_key(self, e):
+        if e.state & 0xC:                    # Control / Command combinations
+            return
+        key = e.keysym
+        if isinstance(e.widget, (ttk.Entry, tk.Entry)):
+            if key in ("Return", "KP_Enter"):
+                self.commit()
+            elif key == "Escape":
+                self.canvas.focus_set()
+            return
+        shift = bool(e.state & 1)
+        actions = {
+            "space": self.toggle_play, "i": self.set_in, "o": self.set_out,
+            "return": self.commit, "kp_enter": self.commit,
+            "left": lambda: self.seek(self.pos - (10 if shift else 1)),
+            "right": lambda: self.seek(self.pos + (10 if shift else 1)),
+            "comma": lambda: self.step(-1), "period": lambda: self.step(1),
+            "backspace": self.delete_clip, "delete": self.delete_clip,
+            "escape": self.deselect,
+        }
+        if key.lower() in actions:
+            actions[key.lower()]()
+
+    # -- files
+    def status(self, text, warn=False):
+        self.l_status.configure(text=text, fg=WARN if warn else MUTED)
+
+    def confirm_discard(self):
+        """Offer to save unsaved work. False means 'stay here'."""
+        if not self.dirty or not self.clips:
+            return True
+        ans = messagebox.askyesnocancel(APP_NAME, "Save your clip list first?", parent=self.root)
+        return False if ans is None else (self.save_project() if ans else True)
+
+    def busy(self):
+        if self.exporter:
+            messagebox.showinfo(APP_NAME, "Please wait for the export to finish, or cancel it first.",
+                                parent=self.root)
+        return bool(self.exporter)
+
+    def ask_video(self, title="Choose a video"):
+        pats = tuple("*." + e for e in VIDEO_EXTS) + tuple("*." + e.upper() for e in VIDEO_EXTS)
+        return filedialog.askopenfilename(parent=self.root, title=title,
+                                          filetypes=[("Video files", pats), ("All files", "*")])
+
+    def open_video(self):
+        if self.busy() or not self.confirm_discard():
+            return
+        path = self.ask_video()
+        if path and self.load_media(path):
+            self.clips, self.project_path, self.dirty = [], None, False
+            self.deselect()
+            self._refresh()
+
+    def load_media(self, path):
+        self.root.configure(cursor="watch")
+        self.root.update_idletasks()
+        try:
+            media = Media(self.ffmpeg, path)
+        except (ValueError, OSError, subprocess.TimeoutExpired) as e:
+            messagebox.showerror(APP_NAME, "Couldn't open this video.\n\n%s" % e, parent=self.root)
+            return False
+        finally:
+            self.root.configure(cursor="")
+        self.pause(refresh=False)
+        self.media, self.pos = media, 0.0
+        self.canvas.itemconfigure(self.c_msg, state="hidden")
+        self.canvas.focus_set()
+        self.status("")
+        self.seek(0)
+        return True
+
+    def save_project(self, ask=False):
+        if not self.media:
+            return False
+        path = self.project_path
+        if ask or not path:
+            stem = os.path.splitext(os.path.basename(self.media.path))[0]
+            path = filedialog.asksaveasfilename(parent=self.root, title="Save clip list", defaultextension=".json",
+                                                initialdir=os.path.dirname(self.media.path),
+                                                initialfile=stem + "_clips.json",
+                                                filetypes=[("Clip list", "*.json")])
+            if not path:
+                return False
+        data = {"app": APP_NAME, "version": 1, "video": self.media.path,
+                "clips": [dict({"name": c.name, "in": round(c.start, 4), "out": round(c.end, 4)},
+                               **({"max_mb": c.max_mb} if c.max_mb else {})) for c in self.clips]}
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, path)
+        except OSError as e:
+            if tmp and os.path.exists(tmp):
+                os.remove(tmp)
+            messagebox.showerror(APP_NAME, "Couldn't save the clip list.\n\n%s" % e, parent=self.root)
+            return False
+        self.project_path, self.dirty = path, False
+        self.status("Saved %s" % os.path.basename(path))
+        self._refresh()
+        return True
+
+    def load_project(self):
+        if self.busy() or not self.confirm_discard():
+            return
+        path = filedialog.askopenfilename(parent=self.root, title="Load clip list",
+                                          filetypes=[("Clip list", "*.json"), ("All files", "*")])
+        if path:
+            self.load_project_file(path)
+
+    def load_project_file(self, path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            video = str(data["video"])
+            clips = [Clip(str(c["name"]), float(c["in"]), float(c["out"]),
+                          float(c["max_mb"]) if c.get("max_mb") else None) for c in data["clips"]]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            messagebox.showerror(APP_NAME, "This isn't a clip list I can read.\n\n%r" % e, parent=self.root)
+            return
+        moved = False
+        if not os.path.isfile(video):
+            beside = os.path.join(os.path.dirname(path), os.path.basename(video))
+            moved = True
+            if os.path.isfile(beside):
+                video = beside
+            else:
+                messagebox.showinfo(APP_NAME, "The video has moved. Please find:\n\n%s" % os.path.basename(video),
+                                    parent=self.root)
+                video = self.ask_video("Find " + os.path.basename(video))
+        if not video or not self.load_media(video):
+            return
+        self.clips, self.project_path, self.dirty = clips, path, moved
+        self.deselect()
+        self._refresh()
+        over = sum(c.end > self.media.duration + 0.5 for c in clips)
+        self.status("%d clips run past the end of this video. Is it the right file?" % over if over
+                    else "Loaded %d clips" % len(clips), warn=bool(over))
+
+    def quit(self):
+        if self.exporter and not messagebox.askyesno(APP_NAME, "An export is running. Stop it and quit?",
+                                                     parent=self.root):
+            return
+        if not self.confirm_discard():
+            return
+        if self.exporter:
+            self.exporter.cancel()
+            self.exporter.join(5)
+        if self.play:
+            self.play.stop()
+        self.root.destroy()
+
+    # -- transport
+    def box(self):
+        """Preview frame size: fits the canvas in the video's shape, at most 960x540-ish."""
+        cw, ch = max(160, self.canvas.winfo_width()), max(90, self.canvas.winfo_height())
+        k = min(1.0, (960 * 540 / float(cw * ch)) ** 0.5)
+        return max(2, int(cw * k) // 2 * 2), max(2, int(ch * k) // 2 * 2)
+
+    def clamp(self, t):
+        return min(max(0.0, t), max(0.0, self.media.duration - 1.0 / self.media.fps))
+
+    def show(self, size, rgb):
+        self.photo = tk.PhotoImage(data=b"P6 %d %d 255\n" % size + rgb, format="PPM")
+        self.canvas.itemconfigure(self.c_img, image=self.photo)
+
+    def seek(self, t, exact=True):
+        if not self.media:
+            return
+        was_playing = self.play is not None
+        if was_playing:
+            self.pause(refresh=False)
+        self.pos = self.clamp(t)
+        self.play_end = None
+        if was_playing:
+            self.start_play(self.pos)
+        else:
+            self.stills.ask(self.media, self.pos, self.box(), exact)
+        self.draw_position()
+
+    def step(self, n):
+        if self.media:
+            self.pause()
+            self.seek((round(self.pos * self.media.fps) + n) / self.media.fps)
+
+    def goto(self):
+        t = parse_time(self.v_goto.get())
+        if t is None:
+            self.status("Type a time like 1:02:30 or 62:30", warn=True)
+        elif self.media:
+            self.canvas.focus_set()
+            self.seek(t)
+
+    def start_play(self, t, end=None):
+        if not self.media:
+            return
+        if self.play:
+            self.play.stop()
+        self.stills.cancel()
+        self.pos, self.play_end = self.clamp(t), end
+        self.play = Playback(self.ffmpeg, self.media, self.pos, self.box())
+        self.b_play.set(playing=True)
+
+    def pause(self, refresh=True):
+        if self.play:
+            self.play.stop()
+            self.play = None
+            if refresh:
+                self.stills.ask(self.media, self.pos, self.box())
+        self.b_play.set(playing=False)
+
+    def toggle_play(self):
+        if not self.media:
+            return
+        if self.play:
+            self.pause()
+        else:
+            at_end = self.pos >= self.media.duration - 2.0 / self.media.fps
+            self.start_play(0 if at_end else self.pos)
+
+    def _tick(self):
+        p = self.play
+        if p:
+            if p.running():
+                frame = p.next_frame()
+                if frame:
+                    self.show(p.size, frame[1])
+                self.pos = min(p.position(), self.media.duration)
+                if self.play_end is not None and self.pos >= self.play_end:
+                    self.pos = self.play_end
+                    self.play_end = None
+                    self.pause()
+                elif p.finished() and self.pos >= self.media.duration - 0.1 or self.pos >= self.media.duration:
+                    self.pos = self.clamp(self.media.duration)
+                    self.pause()
+                self.draw_position()
+            if p.sound_error and not self.sound_warned:
+                self.sound_warned = True
+                self.status("No sound in preview (%s). Exported clips still have sound." % p.sound_error, warn=True)
+        else:
+            latest = None
+            while True:
+                try:
+                    latest = self.stills.results.get_nowait()
+                except queue.Empty:
+                    break
+            # While dragging, show every finished frame; otherwise only the one asked for last.
+            if latest and latest[2] and (latest[0] == self.stills.serial or self.drag_resume is not None):
+                self.show(latest[1], latest[2])
+        self.poll_export()
+        self.root.after(12, self._tick)
+
+    def on_resize(self, e):
+        self.canvas.coords(self.c_img, e.width // 2, e.height // 2)
+        self.canvas.coords(self.c_msg, e.width // 2, e.height // 2)
+        if self.resize_job:
+            self.root.after_cancel(self.resize_job)
+        self.resize_job = self.root.after(200, self.after_resize)
+
+    def after_resize(self):
+        self.resize_job = None
+        if self.media:
+            if self.play:
+                self.start_play(self.pos, self.play_end)
+            else:
+                self.stills.ask(self.media, self.pos, self.box())
+
+    # -- timeline
+    def x_of(self, t):
+        return 8 + (self.timeline.winfo_width() - 16) * min(1.0, t / self.media.duration)
+
+    def t_of(self, x):
+        return self.media.duration * min(1.0, max(0.0, (x - 8) / max(1.0, self.timeline.winfo_width() - 16.0)))
+
+    def draw_timeline(self):
+        c = self.timeline
+        c.delete("all")
+        w = c.winfo_width()
+        top, bottom = 16, 38
+        rounded(c, 8, top, w - 8, bottom, 5, fill="#D3DBE0", outline="")
+        if not self.media:
+            return
+        step = next((s for s in (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200)
+                     if s * (w - 16) / self.media.duration >= 74), 14400)
+        t = 0
+        while t <= self.media.duration:
+            x = self.x_of(t)
+            c.create_line(x, bottom + 2, x, bottom + 6, fill="#93A0AB")
+            if x < w - 44:
+                c.create_text(x if t else x - 1, bottom + 15, text=fmt_time(t, 0), fill=MUTED, font=self.f_small,
+                              anchor="center" if t else "w")
+            t += step
+        for clip in self.clips:
+            a, b = self.x_of(clip.start), self.x_of(clip.end)
+            on = clip is self.editing
+            c.create_rectangle(a, top, max(b, a + 2), bottom, outline=BG, fill=ACCENT if on else TEAL)
+            if b - a > 56:
+                text = clip.name
+                while len(text) > 3 and self.name_font.measure(text) > b - a - 12:
+                    text = text[:-2].rstrip("…") + "…"
+                c.create_text(a + 6, (top + bottom) / 2, text=text, anchor="w", fill="white", font=self.f_small)
+        # In and Out are a silver and a teal ball, joined by a line
+        if self.mark_in is not None and self.mark_out is not None and self.mark_out > self.mark_in:
+            c.create_line(self.x_of(self.mark_in), 8, self.x_of(self.mark_out), 8, fill=ACCENT, width=2)
+        for t, light, dark in ((self.mark_in, "#FFFFFF", "#A9B8C0"), (self.mark_out, "#6FA9B8", "#2D5D73")):
+            if t is not None:
+                x = self.x_of(t)
+                c.create_line(x, 8, x, bottom, fill=ACCENT, width=2)
+                c.create_oval(x - 6, 2, x + 6, 14, fill=dark, outline=ACCENT)
+                c.create_oval(x - 4, 3, x + 3, 10, fill=light, outline="")
+        c.create_line(0, 0, 0, 0, fill=TEXT, width=2, tags="head")
+        c.create_polygon(0, 0, 0, 0, 0, 0, fill=TEXT, outline="", tags="knob")
+        self.draw_position()
+
+    def draw_hover(self, x):
+        c = self.timeline
+        c.delete("hover")
+        if x is None or not self.media:
+            return
+        c.create_line(x, 16, x, 38, fill=TEXT, dash=(2, 2), tags="hover")
+        half = self.name_font.measure("0:00:00") / 2 + 6
+        mid = min(max(x, half + 2), c.winfo_width() - half - 2)
+        c.create_rectangle(mid - half, 44, mid + half, 61, fill=TEXT, outline="", tags="hover")
+        c.create_text(mid, 52.5, text=fmt_time(self.t_of(x), 0), fill="white", font=self.f_small, tags="hover")
+
+    def draw_position(self):
+        self.l_pos.configure(text=fmt_time(self.pos))
+        if self.media and self.timeline.find_withtag("head"):
+            x = self.x_of(self.pos)
+            self.timeline.coords("head", x, 12, x, 44)
+            self.timeline.coords("knob", x - 6, 49, x + 6, 49, x, 40)
+
+    def drag_start(self, e):
+        self.canvas.focus_set()
+        if self.media:
+            self.drag_resume = self.play is not None
+            self.pause(refresh=False)
+            self.seek(self.t_of(e.x), exact=False)
+
+    def drag_move(self, e):
+        if self.media and self.drag_resume is not None:
+            self.seek(self.t_of(e.x), exact=False)
+
+    def drag_end(self, e):
+        if self.media and self.drag_resume is not None:
+            resume, self.drag_resume = self.drag_resume, None
+            self.seek(self.t_of(e.x))
+            if resume:
+                self.start_play(self.pos)
+
+    # -- marks and clips
+    def set_marks(self, a, b):
+        self.mark_in, self.mark_out = a, b
+        self.v_in.set("" if a is None else fmt_time(a))
+        self.v_out.set("" if b is None else fmt_time(b))
+        self.show_length()
+        self.draw_timeline()
+
+    def show_length(self):
+        a, b = self.mark_in, self.mark_out
+        ok = a is not None and b is not None and b > a
+        self.l_length.configure(text=fmt_time(b - a, 1) + " long" if ok else "")
+
+    def set_in(self):
+        if self.media:
+            self.read_marks(quiet=True)
+            out = self.mark_out if self.mark_out is not None and self.mark_out > self.pos else None
+            self.set_marks(self.pos, out)
+
+    def set_out(self):
+        if self.media:
+            self.read_marks(quiet=True)
+            self.set_marks(self.mark_in, self.pos)
+            if not self.v_name.get().strip():
+                self.e_name.focus_set()
+
+    def read_marks(self, quiet=False):
+        """Take typed In/Out values. Returns True when they form a valid clip."""
+        if not self.media:
+            return False
+        vals = []
+        for var, old in ((self.v_in, self.mark_in), (self.v_out, self.mark_out)):
+            # Keep full precision when the text wasn't touched.
+            same = old is not None and var.get() == fmt_time(old)
+            vals.append(old if same else parse_time(var.get()))
+        self.mark_in, self.mark_out = vals
+        self.show_length()
+        self.draw_timeline()
+        a, b = vals
+        problem = None
+        if a is None or b is None:
+            problem = "Set both an In and an Out point (like 1:02:30)."
+        elif a >= self.media.duration:
+            problem = "The In point is past the end of the video."
+        elif min(b, self.media.duration) - a < MIN_CLIP:
+            problem = "The Out point must come after the In point."
+        if problem:
+            if not quiet:
+                self.status(problem, warn=True)
+            return False
+        self.mark_out = min(b, self.media.duration)
+        return True
+
+    def taken(self, name, ignore=None):
+        key = safe_filename(name).lower()
+        return any(safe_filename(c.name).lower() == key for c in self.clips if c is not ignore)
+
+    def free_next(self, name):
+        name = next_name(name)
+        while name and self.taken(name):
+            name = next_name(name)
+        return name
+
+    def commit(self):
+        (self.update_clip if self.editing else self.add_clip)()
+
+    def check_name(self, name, ignore=None):
+        if name and not self.taken(name, ignore):
+            return True
+        self.status("There's already a clip called \"%s\"." % name if name else "Type a clip name.", warn=True)
+        self.e_name.focus_set()
+        self.e_name.selection_range(0, "end")
+        return False
+
+    def add_clip(self):
+        if not self.read_marks():
+            return
+        name = self.v_name.get().strip()
+        if self.editing and name == self.editing.name:
+            name = self.free_next(name)      # a new clip started from a selected one
+            self.v_name.set(name)
+        if not self.check_name(name):
+            return
+        self.clips.append(Clip(name, self.mark_in, self.mark_out))
+        self.dirty = True
+        self.deselect()
+        self.v_name.set(self.free_next(name))
+        self.status("Added \"%s\"" % name)
+        self.canvas.focus_set()
+        self._refresh()
+        self.tree.see(self.tree.get_children()[-1])
+
+    def update_clip(self):
+        clip = self.editing
+        if not clip or not self.read_marks():
+            return
+        name = self.v_name.get().strip()
+        if not self.check_name(name, ignore=clip):
+            return
+        clip.name, clip.start, clip.end, clip.status = name, self.mark_in, self.mark_out, ""
+        self.dirty = True
+        self.status("Updated \"%s\"" % name)
+        self.canvas.focus_set()
+        self._refresh()
+
+    def delete_clip(self):
+        clip = self.editing
+        if clip and messagebox.askyesno(APP_NAME, "Delete \"%s\" from the list?" % clip.name, parent=self.root):
+            self.clips.remove(clip)
+            self.dirty = True
+            self.deselect()
+            self._refresh()
+
+    def split_dialog(self):
+        """Fill the clip list with equal pieces covering the whole video."""
+        if not self.media or self.exporter:
+            return
+        self.pause()
+        m = self.media
+        d = tk.Toplevel(self.root, bg=PANEL, padx=22, pady=20)
+        d.title("Split Evenly")
+        d.transient(self.root)
+        d.resizable(False, False)
+        v_len, v_mb = tk.StringVar(value="2:20"), tk.StringVar(value="400")
+        v_name = tk.StringVar(value=safe_filename(os.path.splitext(os.path.basename(m.path))[0]))
+        v_mode = tk.StringVar(value="time")
+        rate = m.bytes / m.duration / 1e6    # average MB per second
+        Segments(d, v_mode, [("By length", "time", True), ("By file size", "size", True)], self.f, stretch=True).grid(
+            row=0, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+        for i, (lab, var, mode) in enumerate((("Cut every (min:sec)", v_len, "time"),
+                                              ("Size limit (MB)", v_mb, "size"), ("Name", v_name, None)), 1):
+            self._label(d, lab, anchor="w").grid(row=i, column=0, sticky="w", padx=(0, 16))
+            e = ttk.Entry(d, textvariable=var, font=self.f, width=26)
+            e.grid(row=i, column=1, sticky="ew", pady=4)
+            if mode:                         # clicking into a box picks that option
+                e.bind("<Button-1>", lambda ev, mode=mode: v_mode.set(mode))
+        info = self._label(d, anchor="w", justify="left", wraplength=400, height=3)
+        info.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(10, 10))
+
+        def values():
+            length = parse_time(v_len.get())
+            try:
+                mb = float(v_mb.get())
+            except ValueError:
+                mb = 0
+            if v_mode.get() == "size":       # 15% headroom: some stretches are busier than average
+                length = float(int(mb * 0.85 / rate))
+            return (length if length and length >= 1 else None), (mb if mb > 0 else None)
+
+        def preview(*_):
+            length, mb = values()
+            if not length or not mb:
+                info.configure(text="Type a length like 2:20 and a size like 400.", fg=WARN)
+                return
+            avg = rate * min(length, m.duration)
+            text = "%d pieces of %s, about %.0f MB each." % (len(split_points(m.duration, length)),
+                                                             fmt_time(min(length, m.duration), 0), avg)
+            if avg > mb * 0.9:               # leave room for busier stretches
+                text += (" Some may go over %g MB. %s would be safer."
+                         % (mb, fmt_time(max(1, int(mb * 0.85 / rate)), 0)))
+            info.configure(text=text, fg=WARN if avg > mb * 0.9 else MUTED)
+
+        def apply(*_):
+            length, mb = values()
+            name = v_name.get().strip()
+            if not length or not mb or not name:
+                return
+            replace = False
+            if self.clips:
+                replace = messagebox.askyesnocancel(APP_NAME, "Replace the clips already in the list?\n\n"
+                                                              "Choose No to keep them too.", parent=d)
+                if replace is None:
+                    return
+            pieces = split_points(m.duration, length)
+            n = len(pieces)
+            names = ["%s_%0*dof%d" % (name, len(str(n)), i + 1, n) for i in range(n)]
+            if not replace and any(self.taken(x) for x in names):
+                messagebox.showinfo(APP_NAME, "Some of those names are already in the list. "
+                                              "Please use a different name.", parent=d)
+                return
+            self.clips = ([] if replace else self.clips) + [Clip(x, a, b, mb) for x, (a, b) in zip(names, pieces)]
+            self.dirty = True
+            d.destroy()
+            self.deselect()
+            self._refresh()
+            self.status("Added %d pieces. Click Export all to cut them." % n)
+            self.canvas.focus_set()
+
+        for var in (v_len, v_mb, v_mode):
+            var.trace_add("write", preview)
+        row = tk.Frame(d, bg=PANEL)
+        row.grid(row=5, column=0, columnspan=2, sticky="e")
+        self._button(row, "Cancel", d.destroy).pack(side="left", padx=(0, 8))
+        self._button(row, "Add pieces", apply, "primary").pack(side="left")
+        d.bind("<Return>", apply)
+        d.bind("<Escape>", lambda e: d.destroy())
+        preview()
+        d.geometry("+%d+%d" % (self.root.winfo_rootx() + 240, self.root.winfo_rooty() + 160))
+        d.grab_set()
+        d.focus_set()
+
+    def shrink_dialog(self):
+        """Make small copies of the whole video, or of the listed clips, for uploading."""
+        if not self.media or self.exporter:
+            return
+        self.pause()
+        m = self.media
+        d = tk.Toplevel(self.root, bg=PANEL, padx=22, pady=20)
+        d.title("Shrink")
+        d.transient(self.root)
+        d.resizable(False, False)
+        v_what, v_quality, v_speed = (tk.StringVar(value=x) for x in ("all", "best", "slow"))
+        v_size, v_mb = tk.StringVar(value="1080"), tk.StringVar(value="400")
+        groups = [("Shrink", v_what, [("Whole video", "all"), ("Clips in the list", "clips")]),
+                  ("Quality", v_quality, [("Best", "best"), ("Good", "good"), ("Preview only", "preview")]),
+                  ("Picture size", v_size, [("Original", "0"), ("1080p", "1080"), ("720p", "720"), ("360p", "360")]),
+                  ("Speed", v_speed, [("Better picture", "slow"), ("Faster (Mac video chip)", "fast")])]
+        for i, (lab, var, choices) in enumerate(groups):
+            self._label(d, lab, anchor="w").grid(row=i, column=0, sticky="w", padx=(0, 16), pady=6)
+            Segments(d, var, [(text, value, not ((value == "clips" and not self.clips) or
+                                                 (value == "fast" and not IS_MAC)))
+                              for text, value in choices], self.f).grid(row=i, column=1, sticky="w")
+        self._label(d, "Keep files under (MB)", anchor="w").grid(row=4, column=0, sticky="w", padx=(0, 16), pady=6)
+        ttk.Entry(d, textvariable=v_mb, font=self.f, width=8).grid(row=4, column=1, sticky="w")
+        info = self._label(d, anchor="nw", justify="left", wraplength=480, height=3)
+        info.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(10, 10))
+
+        def settings():
+            try:
+                mb = float(v_mb.get())
+            except ValueError:
+                return None
+            if not 5 <= mb <= 100000:
+                return None
+            return Shrink(m, v_quality.get(), int(v_size.get()), v_speed.get() == "fast", mb)
+
+        def preview(*_):
+            sh = settings()
+            if not sh:
+                info.configure(text="Type a size limit in MB, like 400.", fg=WARN)
+                return
+            if v_what.get() == "clips":
+                longest = max(c.end - c.start for c in self.clips)
+                tight = sh.kbps(longest) < sh.total * 0.6
+                text = "%d clips, each under %g MB." % (len(self.clips), sh.max_mb)
+                if tight:
+                    text += " Your longest clip is %s, so its picture will suffer. Shorter clips look better." \
+                            % fmt_time(longest, 0)
+                info.configure(text=text, fg=WARN if tight else MUTED)
+                return
+            n = sh.sections()[0]
+            text = ("1 file" if n == 1 else "%d files of about %s" % (n, fmt_time(m.duration / n, 0)))
+            text += ", each under %g MB." % sh.max_mb
+            if n > 1:
+                text += " Cuts are placed at pauses in the talking."
+            info.configure(text=text, fg=MUTED)
+
+        def quality_changed(*_):
+            if v_quality.get() == "preview":
+                v_size.set("360")
+            elif v_size.get() == "360":
+                v_size.set("1080")
+
+        def go(*_):
+            sh = settings()
+            if not sh:
+                return
+            whole = v_what.get() == "all"
+            d.destroy()
+            folder = filedialog.askdirectory(parent=self.root, title="Save the small copies to",
+                                             initialdir=os.path.dirname(m.path))
+            if folder:
+                self.shrink_to(folder, sh, whole)
+
+        for var in (v_what, v_quality, v_size, v_mb):
+            var.trace_add("write", preview)
+        v_quality.trace_add("write", quality_changed)
+        row = tk.Frame(d, bg=PANEL)
+        row.grid(row=6, column=0, columnspan=2, sticky="e")
+        self._button(row, "Cancel", d.destroy).pack(side="left", padx=(0, 8))
+        self._button(row, "Shrink", go, "primary").pack(side="left")
+        d.bind("<Return>", go)
+        d.bind("<Escape>", lambda e: d.destroy())
+        preview()
+        d.geometry("+%d+%d" % (self.root.winfo_rootx() + 200, self.root.winfo_rooty() + 140))
+        d.grab_set()
+        d.focus_set()
+
+    def shrink_to(self, folder, shrink, whole):
+        if not whole:
+            self.export_to(folder, shrink=shrink)
+            return
+        # Looking for pauses takes a few seconds, so do it off the main thread.
+        m = self.media
+        count, slack = shrink.sections()
+        found = []
+
+        def search():
+            found.append([find_pause(self.ffmpeg, m, m.duration * i / count, slack) for i in range(1, count)])
+
+        def wait():
+            if not found:
+                self.root.after(100, wait)
+                return
+            wait_box.destroy()
+            if self.media is not m or self.exporter:
+                return
+            edges = [0.0] + found[0] + [m.duration]
+            stem = safe_filename(os.path.splitext(os.path.basename(m.path))[0])
+            names = [stem] if count == 1 else ["%s_%0*dof%d" % (stem, len(str(count)), i + 1, count)
+                                              for i in range(count)]
+            parts = [Clip(n, a, b) for n, a, b in zip(names, edges, edges[1:])]
+            if self.export_to(folder, parts, shrink):
+                # Where each section sits in the original, as a clip list the app can load.
+                try:
+                    with open(os.path.join(folder, stem + "_sections.json"), "w", encoding="utf-8") as f:
+                        json.dump({"app": APP_NAME, "version": 1, "video": m.path,
+                                   "clips": [{"name": c.name, "in": round(c.start, 4), "out": round(c.end, 4)}
+                                             for c in parts]}, f, indent=2, ensure_ascii=False)
+                except OSError:
+                    pass
+
+        wait_box = tk.Toplevel(self.root, bg=PANEL, padx=30, pady=24)
+        wait_box.title(APP_NAME)
+        wait_box.transient(self.root)
+        wait_box.protocol("WM_DELETE_WINDOW", lambda: None)
+        self._label(wait_box, "Finding pauses to cut at…", fg=TEXT).pack()
+        wait_box.geometry("+%d+%d" % (self.root.winfo_rootx() + 300, self.root.winfo_rooty() + 220))
+        wait_box.grab_set()
+        threading.Thread(target=search, daemon=True).start()
+        wait()
+
+    def deselect(self):
+        self.editing = None
+        self.tree.selection_set(())
+        self.v_name.set("")
+        self.set_marks(None, None)
+        self._refresh_buttons()
+
+    def clip_of(self, iid):
+        return next((c for c in self.clips if str(id(c)) == iid), None)
+
+    def on_select(self, e):
+        sel = self.tree.selection()
+        clip = self.clip_of(sel[0]) if sel else None
+        if clip is None or clip is self.editing:
+            return
+        self.editing = clip
+        self.pause(refresh=False)
+        self.v_name.set(clip.name)
+        self.set_marks(clip.start, clip.end)
+        self.seek(clip.start)
+        self._refresh_buttons()
+
+    def on_clip_click(self, e):
+        clip = self.clip_of(self.tree.identify_row(e.y))
+        if clip and self.media:
+            self.on_select(e)                # the selection event may still be on its way
+            self.canvas.focus_set()
+            self.start_play(clip.start, clip.end)
+
+    def _refresh(self):
+        """Bring the list, labels and buttons in line with the data."""
+        want = [str(id(c)) for c in self.clips]
+        for iid in self.tree.get_children():
+            if iid not in want:
+                self.tree.delete(iid)
+        for i, c in enumerate(self.clips):
+            vals = (c.name, fmt_time(c.start, 0), fmt_time(c.end - c.start, 0), c.status)
+            if self.tree.exists(want[i]):
+                self.tree.item(want[i], values=vals)
+            else:
+                self.tree.insert("", i, iid=want[i], values=vals)
+        total = sum(c.end - c.start for c in self.clips)
+        self.l_total.configure(text="%d, %s total" % (len(self.clips), fmt_time(total, 0)) if self.clips else "")
+        if self.clips:
+            self.l_empty.place_forget()
+        else:
+            self.l_empty.configure(text="Press I where a clip starts and O where it ends,\nthen name it and press Return."
+                                   if self.media else "Open a video to start marking clips.")
+            self.l_empty.place(relx=0.5, rely=0.55, anchor="center")
+        m = self.media
+        self.l_dur.configure(text="of " + fmt_time(m.duration, 0) if m else "")
+        self.l_file.configure(text=os.path.basename(m.path) if m else APP_NAME)
+        self.l_info.configure(text="%s, %s x %s, %g fps%s" % (human_size(m.bytes), m.width, m.height, m.fps,
+                                                             ", clip list not saved" if self.dirty else "")
+                              if m else "No video open")
+        self.root.title(APP_NAME + (" - " + os.path.basename(m.path) if m else "") + (" (unsaved)" if self.dirty else ""))
+        self.draw_timeline()
+        self._refresh_buttons()
+
+    def _refresh_buttons(self):
+        m, editing, busy = self.media, self.editing, self.exporter
+        self.b_play.set(enabled=bool(m))
+        for b in self.skips + [self.b_save, self.b_add]:
+            b.enable(m)
+        for b in (self.b_split, self.b_shrink):
+            b.enable(m and not busy)
+        self.b_delete.enable(editing)
+        self.b_export.enable(busy or (m and self.clips))
+        self.b_export.set_text("Cancel" if busy else "Export all")
+        # A selected clip gets its own set of buttons, so a new clip never overwrites it by accident.
+        for b in (self.b_update, self.b_add, self.b_add_new, self.b_done):
+            b.pack_forget()
+        if editing:
+            self.b_add_new.pack(side="right", padx=(8, 0))
+            self.b_update.pack(side="left", fill="x", expand=True)
+            self.b_done.pack(side="right", padx=(8, 0), before=self.l_length)
+        else:
+            self.b_add.pack(side="left", fill="x", expand=True)
+        self.l_mode.configure(text=editing.name if editing else "New clip")
+        if busy:
+            self.bar.grid()
+        else:
+            self.bar.grid_remove()
+        if self.export_folder and not busy and any(k in ("done", "big") for k, _, _ in self.export_results):
+            self.b_reveal.pack(side="right", anchor="n", before=self.l_status)
+        else:
+            self.b_reveal.pack_forget()
+
+    # -- export
+    def export_all(self):
+        if self.exporter:
+            self.exporter.cancel()
+            return
+        if not (self.media and self.clips):
+            return
+        folder = filedialog.askdirectory(parent=self.root, title="Export clips to",
+                                         initialdir=os.path.dirname(self.media.path))
+        if folder:
+            self.export_to(folder)
+
+    def export_to(self, folder, clips=None, shrink=None):
+        m = self.media
+        clips = self.clips if clips is None else clips
+        ext = ".mp4" if shrink else os.path.splitext(m.path)[1] or ".mp4"
+        jobs, skipped = [], 0
+        for c in clips:
+            end = min(c.end, m.duration)
+            if end - c.start < MIN_CLIP:
+                c.status = "Skipped"
+                skipped += 1
+                continue
+            c.status = "Waiting"
+            jobs.append([c, c.start, end, os.path.join(folder, safe_filename(c.name) + ("_small" if shrink else "") + ext)])
+        existing = [j for j in jobs if os.path.exists(j[3])]
+        keep_both = False
+        if existing:
+            ans = messagebox.askyesnocancel(
+                APP_NAME, "%d of these files already exist in that folder.\n\nReplace them? "
+                          "Choose No to keep both." % len(existing), parent=self.root)
+            if ans is None:
+                for c in clips:
+                    c.status = ""
+                self._refresh()
+                return False
+            keep_both = not ans
+        used = set()
+        for j in jobs:
+            stem, n = os.path.splitext(j[3])[0], 2
+            # The source video itself is never replaced, whatever was answered.
+            while (j[3].lower() in used or (keep_both and os.path.exists(j[3]))
+                   or (os.path.exists(j[3]) and os.path.samefile(j[3], m.path))):
+                j[3] = "%s %d%s" % (stem, n, ext)
+                n += 1
+            used.add(j[3].lower())
+        if shrink:
+            need = sum(shrink.kbps(j[2] - j[1]) * (j[2] - j[1]) * 125 for j in jobs)
+        else:
+            need = m.bytes * sum(j[2] - j[1] for j in jobs) / m.duration
+        try:
+            free = shutil.disk_usage(folder).free
+        except OSError:
+            free = None
+        if free is not None and need * 1.05 > free and not messagebox.askyesno(
+                APP_NAME, "These clips need about %s but only %s is free there. Export anyway?"
+                          % (human_size(need), human_size(free)), parent=self.root):
+            for c in clips:
+                c.status = ""
+            self._refresh()
+            return False
+        self.pause()
+        self.export_results = []
+        self.export_total, self.export_skipped, self.export_folder = len(jobs), skipped, folder
+        self.bar["value"] = 0
+        self.export_began = time.monotonic()
+        self.export_limit = shrink.max_mb if shrink else None
+        if IS_MAC:                           # keep the Mac awake until the export ends
+            try:
+                self.awake = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
+            except OSError:
+                self.awake = None
+        self.exporter = Exporter(self.ffmpeg, m, jobs, self.v_exact.get(), shrink)
+        self.exporter.start()
+        self._refresh()
+        return True
+
+    def poll_export(self):
+        if not self.exporter:
+            return
+        changed = {}
+        finished = False
+        while True:
+            try:
+                kind, clip, info = self.exporter.events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "finished":
+                finished = True
+                continue
+            if kind == "progress":
+                clip.status = "%d%%" % (info * 100)
+                n = len(self.export_results)
+                self.bar["value"] = (n + info) / max(1, self.export_total)
+                text = "%s %d of %d: %s  %s" % ("Shrinking" if self.export_limit else "Exporting", n + 1,
+                                                self.export_total, clip.name, clip.status)
+                share, spent = float(self.bar["value"]), time.monotonic() - self.export_began
+                if spent > 20 and share > 0.005:
+                    text += ", " + time_left(spent * (1 - share) / share)
+                self.status(text)
+            else:
+                limit = self.export_limit or clip.max_mb
+                if kind == "done" and limit and os.path.getsize(info) > limit * 1e6:
+                    kind = "big"
+                clip.status = {"big": "Too big", "done": "Done", "failed": "Failed", "cancelled": "Stopped"}[kind]
+                self.export_results.append((kind, clip, info))
+                self.bar["value"] = len(self.export_results) / max(1, self.export_total)
+            changed[id(clip)] = clip
+        for clip in changed.values():
+            if self.tree.exists(str(id(clip))):
+                self.tree.set(str(id(clip)), "status", clip.status)
+        if finished:
+            self.finish_export()
+
+    def finish_export(self):
+        stopped = self.exporter.cancelled.is_set()
+        kill(self.awake)
+        if self.awake:
+            self.awake.wait()
+            self.awake = None
+        self.exporter = None
+        big = sum(k == "big" for k, _, _ in self.export_results)
+        done = big + sum(k == "done" for k, _, _ in self.export_results)
+        failed = [(c, i) for k, c, i in self.export_results if k == "failed"]
+        for c in self.clips:
+            if c.status == "Waiting":
+                c.status = ""
+        text = "%s%d of %d clips exported to %s" % ("Stopped. " if stopped else "", done, self.export_total,
+                                                    os.path.basename(self.export_folder) or self.export_folder)
+        if self.export_skipped:
+            text += ". %d skipped: past the end of the video" % self.export_skipped
+        if big:
+            text += ". %d over the size limit: %s" % (big, "set a lower limit and shrink again" if self.export_limit
+                                                      else "split again with a shorter length")
+        self.status(text, warn=bool(failed or stopped or big or self.export_skipped))
+        self._refresh()
+        if failed:
+            messagebox.showerror(APP_NAME, "%d clip(s) couldn't be exported.\n\n%s:\n%s"
+                                 % (len(failed), failed[0][0].name, failed[0][1]), parent=self.root)
+
+
+# ---------------------------------------------------------------- pictures
+# The TAG logo and Dock icon, stored here so the app stays a single file.
+
+LOGO_PNG = (
+    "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"
+    "AElFTkSuQmCC"
+)
+
+ICON_PNG = (
+    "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"
+)
+
+
+def main():
+    if IS_MAC and tk.TkVersion < 8.6:
+        print("Warning: this Python uses Apple's outdated Tk %s, which can show a blank window.\n"
+              "If that happens, install Python from https://www.python.org/downloads/macos/" % tk.TkVersion)
+    root = tk.Tk()
+    root.title(APP_NAME)
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        root.withdraw()
+        print("\nffmpeg is missing. Install it with this line, then run the app again:\n\n  %s\n" % INSTALL_LINE)
+        messagebox.showerror(APP_NAME, "ffmpeg is missing.\n\nThe Terminal window shows the one line to paste "
+                                       "to install it.")
+        return
+    w, h = min(1360, root.winfo_screenwidth() - 40), min(840, root.winfo_screenheight() - 110)
+    root.geometry("%dx%d+20+40" % (w, h))
+    root.minsize(1120, 680)
+    app = App(root, ffmpeg)
+    if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
+        arg = os.path.abspath(sys.argv[1])
+        root.after(200, lambda: app.load_project_file(arg) if arg.lower().endswith(".json")
+                   else (app.load_media(arg) and app._refresh()))
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
