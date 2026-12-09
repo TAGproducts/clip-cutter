@@ -10,6 +10,7 @@ A free Mac app for cutting clips out of very large videos. It opens 10 GB+ files
 - **Export them all at once**, lossless and fast, or re-encoded for exact files
 - **Split evenly** by length or by file size
 - **Shrink** a long video into small copies for uploading, cut at pauses in the talking
+- **Join clips** back into one video, then check every join for skipped or repeated frames and sound drift
 - **Save your clip list** and pick up later
 
 ## Install
@@ -47,12 +48,23 @@ ffmpeg comes with the install line. If you already have ffmpeg, the app uses you
 | Return | Add the clip, or save changes to the selected one |
 | Delete | Delete the selected clip |
 | Esc | Deselect the clip |
+| Cmd + J | Join clips |
 
 ## Lossless or exact?
 
 **Lossless** copies the video without touching the quality. A lossless cut has to begin at a keyframe, so the file can hold a few seconds from before your clip. Most players skip them, but some editing programs may show them.
 
 **Exact** re-encodes each clip, so nothing from before your in point is in the file. Use it when you share a clip and the moments before it are private.
+
+## Joining clips
+
+Click **Join clips…**, add your clips and click **Join**.
+
+- **Pieces of one video** (from Split evenly, Export all or Shrink) are recognized from the small `.json` file saved next to them. They're put back in order and trimmed to their exact in and out points, so the joins are frame-exact.
+- **Separate clips** are joined end to end. Different picture sizes get black bars.
+- **Check every join** compares each join with the original video: it reports any skipped or repeated frame and any sound that jumps or drifts. Without the original, it checks inside the joined file.
+
+Joining re-encodes once. A plain lossless join would repeat or skip frames and let the sound drift at each join.
 
 ## Good to know
 

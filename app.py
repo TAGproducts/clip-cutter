@@ -19,9 +19,12 @@ The video is never loaded into memory: ffmpeg seeks to the requested spot and
 streams small preview frames through a pipe.
 """
 
+import array
 import glob
 import importlib.util
 import json
+import math
+import operator
 import os
 import queue
 import re
@@ -143,6 +146,8 @@ class Media:
             raise ValueError(lines[-1].strip() if lines else "No video found in this file.")
         self.path = path
         self.duration = int(dur.group(1)) * 3600 + int(dur.group(2)) * 60 + float(dur.group(3))
+        start = re.search(r"^\s*Duration: .*?, start: (-?[\d.]+)", info, re.M)
+        self.start = float(start.group(1)) if start else 0.0
         fps = re.search(r"([\d.]+)(k?) fps", video) or re.search(r"([\d.]+)(k?) tbr", video)
         self.fps = float(fps.group(1)) * (1000 if fps.group(2) else 1) if fps else 30.0
         if not 1 <= self.fps <= 480:
@@ -170,6 +175,8 @@ class Shrink:
         near = [(f, t) for f, t in ((23.976, "24000/1001"), (24, "24"), (25, "25"),
                                     (29.97, "30000/1001"), (30, "30")) if abs(f - fps) < 0.02]
         self.fps = near[0][1] if near else "30"
+        # Only re-time frames when the rate really changes: otherwise every frame is kept as it was.
+        self.resample = not near or abs(near[0][0] - media.fps) > 0.02
 
     def max_length(self):
         return self.max_mb * 0.95 * 8000 / self.total
@@ -186,7 +193,7 @@ class Shrink:
         slack = min(15.0, most * 0.1)
         return int(-(-d // (most - 2 * slack))), slack
 
-    def arguments(self, length, fast):
+    def arguments(self, length, fast, start=0.0):
         video = max(150, int(self.kbps(length) - self.audio * len(self.media.audio)))
         if self.height:
             h = self.height
@@ -194,7 +201,13 @@ class Shrink:
                     % (h, h))
         else:
             size = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
-        args = ["-vf", "fps=%s:start_time=0,%s" % (self.fps, size), "-pix_fmt", "yuv420p"]
+        filters = size
+        if self.resample:
+            # Put the new frames on the whole video's grid, so pieces fit back together exactly.
+            num, _, den = self.fps.partition("/")
+            step = float(den or 1) / float(num)
+            filters = "fps=%s:start_time=%.6f,%s" % (self.fps, math.ceil(start / step - 0.001) * step - start, size)
+        args = ["-vf", filters, "-vsync", "0", "-pix_fmt", "yuv420p"]
         if fast:
             args += ["-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "%dk" % (video * 0.93)]
         else:
@@ -494,9 +507,9 @@ class Exporter(threading.Thread):
         for idx in self.media.audio:
             cmd += ["-map", "0:%d" % idx]
         if self.shrink:
-            cmd += self.shrink.arguments(length, self.fast)
+            cmd += self.shrink.arguments(length, self.fast, start)
         elif self.exact:
-            cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p",
+            cmd += ["-vsync", "0", "-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-b:a", "256k"]
         else:
             cmd += ["-c", "copy"]
@@ -557,6 +570,426 @@ class Exporter(threading.Thread):
     def cancel(self):
         self.cancelled.set()
         kill(self.proc)
+
+
+# ---------------------------------------------------------------- join
+
+def natural_key(text):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", text)]
+
+
+def frame_step(fps):
+    for nominal in (24, 30, 48, 60, 120):
+        if abs(fps - nominal * 1000 / 1001.0) < 0.01:
+            return 1001.0 / (nominal * 1000)
+    return 1.0 / fps
+
+
+def first_frame_at(ffmpeg, media, t):
+    """Time of the first picture at or after t in a video, read from its packets."""
+    cmd = [ffmpeg, "-nostdin", "-v", "error", "-copyts", "-ss", "%.6f" % max(0.0, t - 1.5), "-i", media.path,
+           "-map", "0:V:0", "-frames:v", "500", "-c", "copy", "-f", "framecrc", "pipe:1"]
+    try:
+        out = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=120).stdout.decode()
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    tb = re.search(r"#tb 0: (\d+)/(\d+)", out)
+    if not tb:
+        return None
+    unit = int(tb.group(1)) / int(tb.group(2))
+    times = sorted(int(l.split(",")[2]) * unit - media.start for l in out.splitlines()
+                   if l.strip() and not l.startswith("#"))
+    later = [x for x in times if x >= t - 0.0005]
+    return later[0] if later and times[0] < t else None
+
+
+def find_split(paths):
+    """If these files are pieces of one video cut by this app, return
+    (original video or None, [(in, out) for each path]). Otherwise None."""
+    want = [os.path.basename(p).lower() for p in paths]
+    stems = [re.sub(r"( \d+)?(_small)?$", "", os.path.splitext(w)[0]) for w in want]
+    for folder in sorted({os.path.dirname(p) for p in paths}):
+        for jf in sorted(glob.glob(os.path.join(folder, "*.json")))[:80]:
+            try:
+                if os.path.getsize(jf) > 4e6:
+                    continue
+                with open(jf, encoding="utf-8") as f:
+                    data = json.load(f)
+                by_file, by_name = {}, {}
+                for c in data["clips"]:
+                    span = (float(c["in"]), float(c["out"]))
+                    if c.get("file"):
+                        by_file[str(c["file"]).lower()] = span
+                    by_name[safe_filename(str(c["name"])).lower()] = span
+                spans = [by_file.get(w) or by_name.get(st) for w, st in zip(want, stems)]
+                video = str(data.get("video", ""))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if all(spans):
+                if not os.path.isfile(video):
+                    beside = os.path.join(folder, os.path.basename(video))
+                    video = beside if os.path.isfile(beside) else None
+                return video, spans
+    # Names like Interview_03of18: pieces of one video, even without a list.
+    found = [re.match(r"^(.*?)_?(\d+)of(\d+)$", st) for st in stems]
+    if len(paths) > 1 and all(found) and len({(m.group(1), m.group(3)) for m in found}) == 1:
+        return False, None
+    return None
+
+
+class Joiner(threading.Thread):
+    """Joins clips end to end into one file, then checks the joins. Reports through self.events.
+
+    items: [(Media, length, original_in or None)]. In split mode each piece is trimmed to its
+    exact length and pictures and sound are joined separately, so nothing drifts."""
+
+    def __init__(self, ffmpeg, items, out, split, quality, fast, check, original):
+        super().__init__(daemon=True)
+        self.ffmpeg, self.items, self.out, self.split = ffmpeg, items, out, split
+        self.quality, self.fast, self.check, self.original = quality, fast, check, original
+        self.events = queue.Queue()
+        self.cancelled = threading.Event()
+        self.proc = None
+        first = items[0][0]
+        self.size = (first.width // 2 * 2 or 1280, first.height // 2 * 2 or 720)
+        self.fps = first.fps
+        self.total = sum(length for _, length, _ in items)
+        self.phases = [0.0] * len(items)
+
+    def find_phases(self, original):
+        """A piece cut without re-encoding starts at the first picture after its in point, not
+        exactly on it. How far after, for each piece; from the original when we have it."""
+        phases = []
+        for m, length, at in self.items:
+            step = frame_step(m.fps)
+            if at is None or not self.split:
+                phases.append(0.0)
+                continue
+            same_rate = original and abs(original.fps - m.fps) < 0.05
+            found = first_frame_at(self.ffmpeg, original, at) if same_rate else None
+            if found is None:
+                found = math.ceil(at / step - 0.001) * step
+            phases.append(min(max(0.0, found - at), step))
+        return phases
+
+    def graph(self):
+        w, h = self.size
+        fit = ("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1"
+               % (w, h, w, h))
+        parts, vs, auds = [], [], []
+        for i, (m, length, _) in enumerate(self.items):
+            v = "[%d:V:0]" % i
+            if self.split:
+                # Keep exactly the pictures that fall between this piece's in and out points.
+                f = "trim=start=0,setpts=PTS-STARTPTS,trim=end=%.6f" % (length - self.phases[i] - 0.0005)
+                if (m.width, m.height) != (w, h):
+                    f += "," + fit
+                parts.append("%s%s,format=yuv420p[v%d]" % (v, f, i))
+            else:
+                parts.append("%s%s,fps=%.6f,format=yuv420p,setpts=PTS-STARTPTS[v%d]" % (v, fit, self.fps, i))
+            if m.audio:
+                a = "[%d:%d]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo" % (i, m.audio[0])
+            else:
+                a = "anullsrc=r=48000:cl=stereo"
+            if self.split:
+                a += ",atrim=start=0:end=%.6f,asetpts=N/SR/TB" % length
+            else:
+                a += (",atrim=end=%.6f,asetpts=N/SR/TB,afade=t=in:d=0.008,afade=t=out:st=%.6f:d=0.008"
+                      % (length, max(0.0, length - 0.008)))
+            parts.append(a + "[a%d]" % i)
+            vs.append("[v%d]" % i)
+            auds.append("[a%d]" % i)
+        n = len(self.items)
+        if self.split:
+            # Pictures and sound joined on their own: each stays exactly on the original's timeline.
+            parts.append("%sconcat=n=%d:v=1:a=0[v]" % ("".join(vs), n))
+            parts.append("%sconcat=n=%d:v=0:a=1[a]" % ("".join(auds), n))
+        else:
+            parts.append("%sconcat=n=%d:v=1:a=1[v][a]" % ("".join(x + y for x, y in zip(vs, auds)), n))
+        return ";".join(parts)
+
+    def command(self, fast, part):
+        cmd = [self.ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-y"]
+        for m, _, _ in self.items:
+            cmd += ["-i", m.path]
+        cmd += ["-filter_complex", self.graph(), "-map", "[v]", "-map", "[a]", "-vsync", "0" if self.split else "1"]
+        if not self.split:
+            cmd += ["-r", "%.6f" % self.fps]
+        if fast:
+            rate = sum(m.bytes for m, _, _ in self.items) * 8 / max(1.0, sum(m.duration for m, _, _ in self.items))
+            cmd += ["-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "%dk" % max(2000, min(rate / 1000, 24000))]
+        else:
+            cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "17" if self.quality == "high" else "22"]
+        g = max(1, int(round(self.fps * 2)))
+        return cmd + ["-pix_fmt", "yuv420p", "-g", str(g), "-c:a", "aac", "-b:a", "256k",
+                      "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", part]
+
+    def run(self):
+        if self.split:
+            self.events.put(("progress", 0.0))
+            ref = None
+            if self.original:
+                try:
+                    ref = Media(self.ffmpeg, self.original)
+                except (ValueError, OSError, subprocess.TimeoutExpired):
+                    ref = None
+            self.phases = self.find_phases(ref)
+        folder, base = os.path.split(self.out)
+        part = os.path.join(folder, ".partial-%d-%s" % (os.getpid(), base))
+        error = self.encode(self.fast, part)
+        if error and self.fast and not self.cancelled.is_set():
+            error = self.encode(False, part)
+        if not error and not self.cancelled.is_set():
+            try:
+                os.replace(part, self.out)
+            except OSError as e:
+                error = str(e)
+        if os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+        if self.cancelled.is_set():
+            self.events.put(("cancelled", None))
+        elif error:
+            self.events.put(("failed", error))
+        else:
+            report = None
+            if self.check:
+                self.events.put(("checking", 0.0))
+                try:
+                    report = check_joins(self.ffmpeg, self.out, self.items, self.original, self.split,
+                                         lambda f: self.events.put(("checking", f)), self.cancelled)
+                except Exception as e:      # a failed check must not lose the finished file
+                    report = {"lines": ["The check couldn't run: %s" % e], "problems": 0, "summary": ""}
+            self.events.put(("done", report))
+
+    def encode(self, fast, part):
+        tail = deque(maxlen=4)
+        try:
+            self.proc = subprocess.Popen(self.command(fast, part), stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            if self.cancelled.is_set():
+                kill(self.proc)
+            for raw in self.proc.stdout:
+                line = raw.decode("utf-8", "replace").strip()
+                m = re.match(r"out_time=(-?)(\d+):(\d+):([\d.]+)", line)
+                if m and not m.group(1):
+                    t = int(m.group(2)) * 3600 + int(m.group(3)) * 60 + float(m.group(4))
+                    self.events.put(("progress", min(0.995, t / max(0.1, self.total))))
+                elif line and not re.match(r"^\w+=", line):
+                    tail.append(line)
+            self.proc.stdout.close()
+            code = self.proc.wait()
+        except OSError as e:
+            return str(e)
+        if code:
+            return "\n".join(tail) or "ffmpeg stopped with code %d" % code
+        return None if os.path.exists(part) and os.path.getsize(part) else "ffmpeg produced no output"
+
+    def cancel(self):
+        self.cancelled.set()
+        kill(self.proc)
+
+
+# -- checking joins
+
+THUMB = (32, 18)
+AUDIO_RATE = 2000
+
+
+def grab_frames(ffmpeg, path, start, length, fps=None):
+    """Tiny gray pictures of every frame in a stretch, for comparing."""
+    w, h = THUMB
+    cmd = [ffmpeg, "-nostdin", "-v", "error", "-ss", "%.6f" % max(0.0, start), "-i", path, "-t", "%.6f" % length,
+           "-map", "0:V:0", "-vf", ("fps=%.6f," % fps if fps else "") + "scale=%d:%d:flags=area,format=gray" % THUMB,
+           "-vsync", "0",
+           "-f", "rawvideo", "pipe:1"]
+    out = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         timeout=300).stdout
+    n = w * h
+    return [out[i:i + n] for i in range(0, len(out) - n + 1, n)]
+
+
+def grab_sound(ffmpeg, path, start, length, stream=None):
+    cmd = [ffmpeg, "-nostdin", "-v", "error", "-ss", "%.6f" % max(0.0, start), "-i", path, "-t", "%.6f" % length,
+           "-map", "0:%d" % stream if stream is not None else "0:a:0", "-ac", "1", "-ar", str(AUDIO_RATE),
+           "-f", "s16le", "pipe:1"]
+    out = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         timeout=300).stdout
+    a = array.array("h")
+    a.frombytes(out[:len(out) // 2 * 2])
+    if sys.byteorder == "big":
+        a.byteswap()
+    return a
+
+
+def difference(a, b):
+    return sum(map(abs, map(operator.sub, a, b)))
+
+
+def frame_offsets(outs, refs, base, reach=3):
+    """For each output picture, which nearby original picture it is (None when too still to tell)."""
+    found = []
+    for i, f in enumerate(outs):
+        scores = sorted((difference(f, refs[i + base + o]), o) for o in range(-reach, reach + 1)
+                        if 0 <= i + base + o < len(refs))
+        if len(scores) < 2 * reach + 1:
+            found.append(None)
+            continue
+        best, second = scores[0][0], scores[1][0]
+        found.append(scores[0][1] if second > 400 and best < 0.6 * second else None)
+    return found
+
+
+def most_common(values):
+    values = [v for v in values if v is not None]
+    if len(values) < 3:
+        return None
+    top = max(set(values), key=values.count)
+    return top if values.count(top) >= 0.6 * len(values) else None
+
+
+def sound_lag(seg, ref, at, reach):
+    """How many samples seg sits after position `at` in ref. None if seg is too quiet."""
+    n = len(seg)
+    if n < 100 or sum(map(operator.mul, seg, seg)) < n * 40 ** 2:
+        return None
+
+    def score(lag):
+        s = at + lag
+        if s < 0 or s + n > len(ref):
+            return -1.0
+        r = ref[s:s + n]
+        return sum(map(operator.mul, seg, r)) / (math.sqrt(sum(map(operator.mul, r, r))) + 1e-9)
+
+    best = max(range(-reach, reach + 1, 3), key=score)
+    best = max(range(best - 3, best + 4), key=score)
+    return best if score(best) > 0 else None
+
+
+def stream_ends(ffmpeg, path):
+    """Length of the picture and of the sound, and how many gaps the picture has."""
+    out = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-i", path, "-map", "0:V:0", "-map", "0:a:0",
+                          "-c", "copy", "-f", "framecrc", "pipe:1"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1800).stdout.decode()
+    tb, ends, pts = {}, {}, []
+    for line in out.splitlines():
+        m = re.match(r"#tb (\d+): (\d+)/(\d+)", line)
+        if m:
+            tb[int(m.group(1))] = int(m.group(2)) / int(m.group(3))
+            continue
+        if line.startswith("#") or not line.strip():
+            continue
+        f = [x.strip() for x in line.split(",")]
+        st, p, d = int(f[0]), int(f[2]), int(f[3])
+        ends[st] = max(ends.get(st, 0.0), (p + d) * tb.get(st, 1.0))
+        if st == 0:
+            pts.append(p * tb.get(0, 1.0))
+    pts.sort()
+    steps = [b - a for a, b in zip(pts, pts[1:])]
+    usual = sorted(steps)[len(steps) // 2] if steps else 0
+    gaps = sum(1 for s in steps if usual and s > usual * 1.6)
+    return ends.get(0, 0.0), ends.get(1, 0.0), gaps
+
+
+def check_joins(ffmpeg, out, items, original, split, progress=lambda f: None, cancelled=None):
+    """Looks at every join for skipped or repeated pictures and for sound that jumps or drifts."""
+    lines, problems, sync = [], 0, []
+    fd = 1.0 / items[0][0].fps
+    joins, t = [], 0.0
+    for k in range(1, len(items)):
+        t += items[k - 1][1]
+        prev, nxt = items[k - 1], items[k]
+        joined_in_original = (split and prev[2] is not None and nxt[2] is not None
+                              and abs(prev[2] + prev[1] - nxt[2]) < 0.01)
+        joins.append((k, t, nxt[2] if joined_in_original else None))
+    ref_stream = ref_fps = None
+    if original:
+        try:
+            ref = Media(ffmpeg, original)
+            ref_stream = ref.audio[0]
+            ref_fps = None if abs(ref.fps - items[0][0].fps) < 0.05 else items[0][0].fps
+        except (ValueError, OSError, IndexError, subprocess.TimeoutExpired):
+            original = None
+    half, pad = 0.5, 0.3
+    for n, (k, at, src) in enumerate(joins):
+        if cancelled is not None and cancelled.is_set():
+            break
+        progress(n / max(1, len(joins)))
+        notes = []
+        outs = grab_frames(ffmpeg, out, at - half, 2 * half)
+        cut = int(round(min(half, at) / fd))
+        if src is not None and original:
+            refs = grab_frames(ffmpeg, original, src - half - pad, 2 * (half + pad), ref_fps)
+            base = int(round((min(half + pad, src) - min(half, at)) / fd))
+            offs = frame_offsets(outs, refs, base)
+            before, after = most_common(offs[:max(0, cut - 1)]), most_common(offs[cut + 1:])
+            if before is None or after is None:
+                notes.append(("ok", "picture too still to compare"))
+            elif after != before:
+                d = after - before
+                notes.append(("bad", "%d frame%s %s" % (abs(d), "" if abs(d) == 1 else "s",
+                                                       "skipped" if d > 0 else "repeated")))
+            ref = grab_sound(ffmpeg, original, src - 0.9, 1.8, ref_stream)
+            snd = grab_sound(ffmpeg, out, at - 0.6, 1.2)
+            r0 = int(round(min(0.9, src) * AUDIO_RATE))
+            o0 = int(round(min(0.6, at) * AUDIO_RATE))
+            w0, w1 = int(0.05 * AUDIO_RATE), int(0.55 * AUDIO_RATE)
+            lb = sound_lag(snd[max(0, o0 - w1):o0 - w0], ref, r0 - (o0 - max(0, o0 - w1)), int(0.15 * AUDIO_RATE))
+            la = sound_lag(snd[o0 + w0:o0 + w1], ref, r0 + w0, int(0.15 * AUDIO_RATE))
+            if lb is not None and la is not None:
+                jump = (la - lb) * 1000.0 / AUDIO_RATE
+                sync.append(abs(la) * 1000.0 / AUDIO_RATE)
+                if abs(jump) > 12:
+                    notes.append(("bad", "sound jumps %d ms" % round(jump)))
+                elif abs(la) * 1000.0 / AUDIO_RATE > 45:
+                    notes.append(("bad", "sound %d ms off the picture" % round(abs(la) * 1000.0 / AUDIO_RATE)))
+            else:
+                notes.append(("ok", "too quiet to compare the sound"))
+        elif src is not None or (split and original is False):
+            # No original to compare with: look for a frozen or jumping picture at the join.
+            diffs = [difference(a, b) for a, b in zip(outs, outs[1:])]
+            if len(diffs) > 6 and 0 < cut < len(diffs) + 1:
+                at_join = diffs[cut - 1]
+                rest = sorted(diffs[:cut - 1] + diffs[cut:])
+                usual = rest[len(rest) // 2]
+                if usual < 300:
+                    notes.append(("ok", "picture too still to compare"))
+                elif at_join < 0.15 * usual:
+                    notes.append(("bad", "a frame may repeat"))
+                elif at_join > 5 * usual and at_join > 2000:
+                    notes.append(("bad", "the picture may jump"))
+        else:
+            notes.append(("ok", "different clips, not compared"))
+        bad = [x for kind, x in notes if kind == "bad"]
+        problems += bool(bad)
+        lines.append(("bad" if bad else "ok", "Join %d at %s: %s" % (k, fmt_time(at, 1), "; ".join(
+            bad or [x for _, x in notes] or ["smooth"]))))
+    progress(1.0)
+    expect = sum(length for _, length, _ in items)
+    v_end, a_end, gaps = stream_ends(ffmpeg, out)
+    if abs(v_end - expect) > 2 * fd or abs(a_end - expect) > 0.06 or gaps:
+        problems += 1
+        lines.append(("bad", "Length: picture %s, sound %s, expected %s%s" % (
+            fmt_time(v_end, 2), fmt_time(a_end, 2), fmt_time(expect, 2), ", %d gaps" % gaps if gaps else "")))
+    else:
+        lines.append(("ok", "Length: %s for picture and sound, as expected" % fmt_time(expect, 2)))
+    if sync:
+        worst = math.ceil(max(sync))
+        lines.append(("bad", "Sound drifts up to %d ms from the original" % worst) if worst > 45 else
+                     ("ok", "Sound within %d ms of the original at every join" % worst))
+    checked = sum(1 for _, _, src in joins if src is not None)
+    if problems:
+        summary = "%d problem%s found. See below." % (problems, "" if problems == 1 else "s")
+    elif not joins:
+        summary = "Only one clip, so there are no joins."
+    elif checked:
+        summary = "All %d joins look seamless." % len(joins)
+    else:
+        summary = "Lengths are right. Different clips can't be compared, so only the lengths were checked."
+    return {"lines": lines, "problems": problems, "summary": summary}
 
 
 # ---------------------------------------------------------------- controls
@@ -673,6 +1106,322 @@ class Segments(tk.Frame):
             lab.configure(bg=ACCENT if on else FIELD, fg="white" if on else TEXT if ok else "#93A0AB")
 
 
+# ---------------------------------------------------------------- join window
+
+class JoinWindow(tk.Toplevel):
+    """Pick clips, join them into one file, and check every join."""
+
+    def __init__(self, app):
+        super().__init__(app.root, bg=PANEL, padx=22, pady=18)
+        self.app, self.ffmpeg = app, app.ffmpeg
+        self.title("Join clips")
+        self.transient(app.root)
+        self.minsize(640, 600)
+        self.clips = []                      # [Media]
+        self.plan = None
+        self.joiner = None
+        self.out = None
+        self.awake = None
+        L, B = app._label, app._button
+
+        L(self, "Join clips", fg=TEXT, fnt=app.f_title, anchor="w").pack(fill="x")
+        L(self, "Puts clips end to end in one video. It re-encodes once, so every join can be exact.",
+          fnt=app.f_small, anchor="w").pack(fill="x", pady=(2, 12))
+
+        row = tk.Frame(self, bg=PANEL)
+        row.pack(fill="x", pady=(0, 6))
+        B(row, "Add clips…", self.add).pack(side="left")
+        self.b_up = B(row, "Move up", lambda: self.move(-1), "quiet")
+        self.b_down = B(row, "Move down", lambda: self.move(1), "quiet")
+        self.b_remove = B(row, "Remove", self.remove, "quiet")
+        self.b_sort = B(row, "Sort by name", self.sort, "quiet")
+        for b in (self.b_sort, self.b_remove, self.b_down, self.b_up):
+            b.pack(side="right")
+
+        box = tk.Frame(self, bg=FIELD, highlightthickness=1, highlightbackground=LINE)
+        box.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(box, columns=("name", "len", "size"), show="headings", selectmode="extended",
+                                 height=7)
+        for col, txt, w, anchor in (("name", "Clip", 330, "w"), ("len", "Length", 90, "e"), ("size", "Size", 90, "e")):
+            self.tree.heading(col, text=txt, anchor=anchor)
+            self.tree.column(col, width=w, minwidth=50, anchor=anchor, stretch=(col == "name"))
+        sb = ttk.Scrollbar(box, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.empty = tk.Label(box, bg=FIELD, fg=MUTED, font=app.f_small, justify="center",
+                              text="Add the clips you want to join.\nPieces from Split evenly or Shrink go back "
+                                   "together frame-exact.")
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.refresh_buttons())
+
+        self.info = L(self, anchor="w", justify="left", wraplength=590, fnt=app.f_small, height=3)
+        self.info.pack(fill="x", pady=(8, 8))
+
+        opts = tk.Frame(self, bg=PANEL)
+        opts.pack(fill="x")
+        self.v_quality, self.v_speed = tk.StringVar(value="high"), tk.StringVar(value="slow")
+        self.v_check = tk.BooleanVar(value=True)
+        for i, (lab, widget) in enumerate((
+                ("Quality", Segments(opts, self.v_quality, [("High", "high", True), ("Smaller file", "small", True)],
+                                     app.f)),
+                ("Speed", Segments(opts, self.v_speed, [("Better picture", "slow", True),
+                                                        ("Faster (Mac video chip)", "fast", IS_MAC)], app.f)),
+                ("Afterwards", tk.Checkbutton(opts, text="Check every join for skips and lag", variable=self.v_check,
+                                              bg=PANEL, fg=TEXT, activebackground=PANEL, selectcolor=FIELD,
+                                              font=app.f, highlightthickness=0, bd=0)))):
+            L(opts, lab, anchor="w").grid(row=i, column=0, sticky="w", padx=(0, 16), pady=4)
+            widget.grid(row=i, column=1, sticky="w", pady=4)
+
+        self.bar = ttk.Progressbar(self, maximum=1.0)
+        self.status = L(self, fnt=app.f_small, anchor="w", justify="left", wraplength=590)
+        self.status.pack(fill="x", pady=(10, 0))
+        self.report = tk.Text(self, height=7, bg=FIELD, fg=TEXT, font=app.f_small, relief="flat", wrap="word",
+                              highlightthickness=1, highlightbackground=LINE, padx=8, pady=6)
+        self.report.tag_configure("bad", foreground=WARN)
+        self.report.tag_configure("ok", foreground=TEXT)
+
+        foot = tk.Frame(self, bg=PANEL)
+        foot.pack(side="bottom", fill="x", pady=(12, 0))
+        self.b_go = B(foot, "Join", self.go, "primary")
+        self.b_go.pack(side="right")
+        self.b_close = B(foot, "Close", self.close)
+        self.b_close.pack(side="right", padx=(0, 8))
+        self.b_show = B(foot, "Show file", self.show_file, "quiet")
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.bind("<Escape>", lambda e: self.close())
+        self.refresh()
+        self.geometry("+%d+%d" % (app.root.winfo_rootx() + 160, app.root.winfo_rooty() + 40))
+        self.focus_set()
+
+    # -- the list
+    def add(self):
+        pats = tuple("*." + e for e in VIDEO_EXTS) + tuple("*." + e.upper() for e in VIDEO_EXTS)
+        paths = filedialog.askopenfilenames(parent=self, title="Choose clips to join",
+                                            filetypes=[("Video files", pats), ("All files", "*")])
+        if not paths:
+            return
+        self.configure(cursor="watch")
+        self.update_idletasks()
+        bad = []
+        have = {os.path.abspath(m.path) for m in self.clips}
+        for p in sorted(paths, key=lambda x: natural_key(os.path.basename(x))):
+            if os.path.abspath(p) in have:
+                continue
+            try:
+                self.clips.append(Media(self.ffmpeg, p))
+            except (ValueError, OSError, subprocess.TimeoutExpired):
+                bad.append(os.path.basename(p))
+        self.configure(cursor="")
+        if bad:
+            messagebox.showerror(APP_NAME, "Couldn't open %s." % ", ".join(bad[:5]), parent=self)
+        self.refresh(sort_split=True)
+
+    def selected(self):
+        ids = self.tree.get_children()
+        return [ids.index(i) for i in self.tree.selection()]
+
+    def move(self, step):
+        rows = sorted(self.selected(), reverse=step > 0)
+        if not rows or not 0 <= rows[0] + step < len(self.clips):
+            return
+        for i in rows:
+            self.clips[i], self.clips[i + step] = self.clips[i + step], self.clips[i]
+        self.refresh(select=[i + step for i in rows])
+
+    def remove(self):
+        for i in sorted(self.selected(), reverse=True):
+            del self.clips[i]
+        self.refresh()
+
+    def sort(self):
+        self.clips.sort(key=lambda m: natural_key(os.path.basename(m.path)))
+        self.refresh()
+
+    def refresh(self, select=(), sort_split=False):
+        self.plan = self.make_plan(sort_split)
+        self.tree.delete(*self.tree.get_children())
+        for i, m in enumerate(self.clips):
+            length = self.plan["items"][i][1] if self.plan else m.duration
+            self.tree.insert("", "end", iid=str(i), values=(os.path.basename(m.path), fmt_time(length, 1),
+                                                            human_size(m.bytes)))
+        self.tree.selection_set([str(i) for i in select])
+        if self.clips:
+            self.empty.place_forget()
+        else:
+            self.empty.place(relx=0.5, rely=0.5, anchor="center")
+        self.info.configure(text=self.plan["note"] if self.plan else "", fg=MUTED)
+        self.refresh_buttons()
+
+    def refresh_buttons(self):
+        busy = self.joiner is not None
+        sel = bool(self.tree.selection())
+        for b in (self.b_up, self.b_down, self.b_remove):
+            b.enable(sel and not busy)
+        self.b_sort.enable(len(self.clips) > 1 and not busy)
+        self.b_go.enable(busy or len(self.clips) > 1)
+        self.b_go.set_text("Cancel" if busy else "Join")
+
+    def make_plan(self, sort_split):
+        """Work out how to join: pieces of one video, or separate clips."""
+        if not self.clips:
+            return None
+        found = find_split([m.path for m in self.clips])
+        names = lambda: ", ".join(os.path.basename(m.path) for m in self.clips[:2])
+        if found:
+            original, spans = found
+            if sort_split:
+                order = sorted(range(len(self.clips)), key=lambda i: spans[i][0])
+                self.clips, spans = [self.clips[i] for i in order], [spans[i] for i in order]
+            items = [(m, b - a, a) for m, (a, b) in zip(self.clips, spans)]
+            name = os.path.basename(original) if original else "one video"
+            note = "These are pieces of %s. Each is trimmed to its exact in and out points" % name
+            note += (", and every join is checked against the original." if original else
+                     ". The original isn't where it was, so joins are checked within the joined file.")
+            gaps = sum(1 for x, y in zip(items, items[1:]) if abs(x[2] + x[1] - y[2]) > 0.01)
+            if gaps:
+                note += " %d join%s skip%s part of the original." % (gaps, "" if gaps == 1 else "s",
+                                                                    "s" if gaps == 1 else "")
+            return {"split": True, "original": original, "items": items, "note": note}
+        if found is False:
+            items, at = [], 0.0
+            for m in self.clips:
+                items.append((m, m.duration, at))
+                at += m.duration
+            return {"split": True, "original": None, "items": items,
+                    "note": "These look like pieces of one video, joined in this order. Clip Cutter's record "
+                            "of where they came from isn't in their folder, so joins are checked within the "
+                            "joined file."}
+        first = self.clips[0]
+        note = "Clips are joined end to end in this order."
+        sizes = {(m.width, m.height) for m in self.clips}
+        if len(sizes) > 1:
+            note += " Their picture sizes differ, so all are fitted to %d x %d with black bars." % (
+                first.width, first.height)
+        if any(abs(m.fps - first.fps) > 0.05 for m in self.clips):
+            note += " All play at %g fps." % round(first.fps, 3)
+        return {"split": False, "original": None, "items": [(m, m.duration, None) for m in self.clips],
+                "note": note}
+
+    # -- joining
+    def go(self):
+        if self.joiner:
+            self.joiner.cancel()
+            return
+        plan = self.plan
+        if not plan or len(self.clips) < 2:
+            return
+        first = self.clips[0].path
+        base = os.path.splitext(os.path.basename(plan["original"] or first))[0]
+        base = re.sub(r"_?\d+of\d+(_small)?$", "", base) if plan["split"] else base
+        path = filedialog.asksaveasfilename(parent=self, title="Save the joined video", defaultextension=".mp4",
+                                            initialdir=os.path.dirname(first), initialfile=base + "_joined.mp4",
+                                            filetypes=[("MP4 video", "*.mp4")])
+        if not path:
+            return
+        if any(os.path.exists(path) and os.path.samefile(path, m.path) for m in self.clips):
+            messagebox.showerror(APP_NAME, "That's one of the clips. Choose another name.", parent=self)
+            return
+        try:
+            free = shutil.disk_usage(os.path.dirname(path)).free
+        except OSError:
+            free = None
+        need = sum(m.bytes for m in self.clips) * (0.5 if self.v_quality.get() == "small" else 1.0)
+        if free is not None and need > free and not messagebox.askyesno(
+                APP_NAME, "This may need about %s but only %s is free there. Join anyway?"
+                          % (human_size(need), human_size(free)), parent=self):
+            return
+        self.out = path
+        self.joiner = Joiner(self.ffmpeg, plan["items"], path, plan["split"], self.v_quality.get(),
+                             self.v_speed.get() == "fast", self.v_check.get(), plan["original"])
+        self.began = time.monotonic()
+        if IS_MAC:
+            try:
+                self.awake = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
+            except OSError:
+                self.awake = None
+        self.joiner.start()
+        self.report.pack_forget()
+        self.b_show.pack_forget()
+        self.bar["value"] = 0
+        self.bar.pack(fill="x", pady=(12, 0), before=self.status)
+        self.status.configure(text="Starting…", fg=MUTED)
+        self.refresh_buttons()
+        self.poll()
+
+    def poll(self):
+        j = self.joiner
+        if not j:
+            return
+        share = 0.9 if j.check else 1.0
+        while True:
+            try:
+                kind, info = j.events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "progress":
+                self.bar["value"] = info * share
+                spent = time.monotonic() - self.began
+                text = "Joining… %d%%" % (info * 100)
+                if spent > 20 and info > 0.01:
+                    text += ", " + time_left(spent * (1 - info) / info)
+                self.status.configure(text=text)
+            elif kind == "checking":
+                self.bar["value"] = share + (1 - share) * info
+                self.status.configure(text="Checking the joins… %d%%" % (info * 100))
+            else:
+                self.finish(kind, info)
+                return
+        self.after(150, self.poll)
+
+    def finish(self, kind, info):
+        self.joiner = None
+        kill(self.awake)
+        if self.awake:
+            self.awake.wait()
+            self.awake = None
+        self.bar.pack_forget()
+        name = os.path.basename(self.out)
+        if kind == "cancelled":
+            self.status.configure(text="Stopped. Nothing was saved.", fg=WARN)
+        elif kind == "failed":
+            self.status.configure(text="The join failed.", fg=WARN)
+            messagebox.showerror(APP_NAME, "Couldn't join the clips.\n\n%s" % info, parent=self)
+        else:
+            self.b_show.pack(side="left")
+            if info is None:
+                self.status.configure(text="Saved %s." % name, fg=MUTED)
+            else:
+                self.status.configure(text="Saved %s. %s" % (name, info["summary"]),
+                                      fg=WARN if info["problems"] else MUTED)
+                self.report.configure(state="normal")
+                self.report.delete("1.0", "end")
+                for tag, line in info["lines"]:
+                    self.report.insert("end", ("⚠ " if tag == "bad" else "✓ ") + line + "\n", tag)
+                if info["problems"]:
+                    self.report.insert("end", "\nA repeated or skipped frame at a join usually means a piece "
+                                              "was cut by an older version of this app. Cut that piece again, "
+                                              "or join from the original.", "ok")
+                self.report.configure(state="disabled")
+                self.report.pack(fill="both", pady=(8, 0), after=self.status)
+        self.refresh_buttons()
+
+    def show_file(self):
+        try:
+            subprocess.Popen(["open", "-R", self.out] if IS_MAC else ["xdg-open", os.path.dirname(self.out)])
+        except OSError:
+            pass
+
+    def close(self):
+        if self.joiner:
+            if not messagebox.askyesno(APP_NAME, "Stop joining and close?", parent=self):
+                return
+            self.joiner.cancel()
+            self.joiner.join(5)
+            kill(self.awake)
+        self.app.join_window = None
+        self.destroy()
+
+
 # ---------------------------------------------------------------- window
 
 class App:
@@ -698,6 +1447,7 @@ class App:
         self.sound_warned = False
         self.stills = StillGrabber(ffmpeg)
         self.export_folder = None
+        self.join_window = None
         self._style()
         self.name_font = font.Font(font=self.f_small)
         self._build()
@@ -755,6 +1505,7 @@ class App:
         tk.Label(bar, image=self.images[0], bg=BG, bd=0).pack(side="left")
         self.b_open = self._button(bar, "Open video…", self.open_video)
         self.b_open.pack(side="right", padx=(8, 0))
+        self._button(bar, "Join clips…", self.join_dialog).pack(side="right", padx=(8, 0))
         self._button(bar, "Load clip list…", self.load_project).pack(side="right", padx=(8, 0))
         self.b_save = self._button(bar, "Save clip list", self.save_project)
         self.b_save.pack(side="right", padx=(8, 0))
@@ -905,6 +1656,8 @@ class App:
         fm.add_command(label="Load Clip List…", command=self.load_project, accelerator=acc + "L")
         fm.add_command(label="Save Clip List", command=self.save_project, accelerator=acc + "S")
         fm.add_command(label="Save Clip List As…", command=lambda: self.save_project(ask=True))
+        fm.add_separator()
+        fm.add_command(label="Join Clips…", command=self.join_dialog, accelerator=acc + "J")
         menu.add_cascade(label="File", menu=fm)
         if IS_MAC:
             r.configure(menu=menu)
@@ -923,7 +1676,8 @@ class App:
     def _bind(self):
         r = self.root
         mod = "Command" if IS_MAC else "Control"
-        for key, fn in (("o", self.open_video), ("l", self.load_project), ("s", self.save_project)):
+        for key, fn in (("o", self.open_video), ("l", self.load_project), ("s", self.save_project),
+                        ("j", self.join_dialog)):
             r.bind("<%s-%s>" % (mod, key), lambda e, fn=fn: (fn(), "break")[1])
         r.bind("<Key>", self.on_key)
         self.e_goto.bind("<Return>", lambda e: (self.goto(), "break")[1])
@@ -1082,7 +1836,18 @@ class App:
         self.status("%d clips run past the end of this video. Is it the right file?" % over if over
                     else "Loaded %d clips" % len(clips), warn=bool(over))
 
+    def join_dialog(self):
+        if self.join_window and self.join_window.winfo_exists():
+            self.join_window.lift()
+            return
+        self.pause()
+        self.join_window = JoinWindow(self)
+
     def quit(self):
+        if self.join_window and self.join_window.winfo_exists() and self.join_window.joiner:
+            self.join_window.close()
+            if self.join_window:
+                return
         if self.exporter and not messagebox.askyesno(APP_NAME, "An export is running. Stop it and quit?",
                                                      parent=self.root):
             return
@@ -1605,15 +2370,7 @@ class App:
             names = [stem] if count == 1 else ["%s_%0*dof%d" % (stem, len(str(count)), i + 1, count)
                                               for i in range(count)]
             parts = [Clip(n, a, b) for n, a, b in zip(names, edges, edges[1:])]
-            if self.export_to(folder, parts, shrink):
-                # Where each section sits in the original, as a clip list the app can load.
-                try:
-                    with open(os.path.join(folder, stem + "_sections.json"), "w", encoding="utf-8") as f:
-                        json.dump({"app": APP_NAME, "version": 1, "video": m.path,
-                                   "clips": [{"name": c.name, "in": round(c.start, 4), "out": round(c.end, 4)}
-                                             for c in parts]}, f, indent=2, ensure_ascii=False)
-                except OSError:
-                    pass
+            self.export_to(folder, parts, shrink, record=stem + "_sections.json")
 
         wait_box = tk.Toplevel(self.root, bg=PANEL, padx=30, pady=24)
         wait_box.title(APP_NAME)
@@ -1725,7 +2482,7 @@ class App:
         if folder:
             self.export_to(folder)
 
-    def export_to(self, folder, clips=None, shrink=None):
+    def export_to(self, folder, clips=None, shrink=None, record=None):
         m = self.media
         clips = self.clips if clips is None else clips
         ext = ".mp4" if shrink else os.path.splitext(m.path)[1] or ".mp4"
@@ -1787,6 +2544,17 @@ class App:
                 self.awake = None
         self.exporter = Exporter(self.ffmpeg, m, jobs, self.v_exact.get(), shrink)
         self.exporter.start()
+        # Where each file sits in the original, as a clip list the app can load. Join uses it
+        # to put pieces back together exactly.
+        stem = safe_filename(os.path.splitext(os.path.basename(m.path))[0])
+        try:
+            with open(os.path.join(folder, record or stem + "_exported.json"), "w", encoding="utf-8") as f:
+                json.dump({"app": APP_NAME, "version": 1, "video": m.path,
+                           "clips": [{"name": j[0].name, "in": round(j[1], 4), "out": round(j[2], 4),
+                                      "file": os.path.basename(j[3])} for j in jobs]},
+                          f, indent=2, ensure_ascii=False)
+        except OSError:
+            pass
         self._refresh()
         return True
 
