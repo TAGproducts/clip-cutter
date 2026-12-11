@@ -1056,7 +1056,6 @@ class Button(tk.Canvas):
             fill, edge, ink = (TINT if hot else self["bg"]), "", ACCENT if self.enabled else "#93A0AB"
         rounded(self, 1, 1, w - 2, h - 2, 7, fill=fill, outline=edge)
         self.create_text(w / 2, h / 2, text=self.text, fill=ink, font=self.font)
-        self.configure(cursor="hand2" if self.enabled else "")
 
 
 class PlayButton(tk.Canvas):
@@ -1094,7 +1093,8 @@ class Segments(tk.Frame):
                 self.columnconfigure(i, weight=1, uniform="s")
             if ok:
                 lab.bind("<Button-1>", lambda e, v=value: var.set(v))
-                lab.configure(cursor="hand2")
+                lab.bind("<Enter>", lambda e, l=lab, v=value: var.get() != v and l.configure(bg=TINT))
+                lab.bind("<Leave>", lambda e: self.draw())
             self.items.append((lab, value, ok))
         trace = var.trace_add("write", lambda *_: self.draw())
         self.bind("<Destroy>", lambda e: e.widget is self and var.trace_remove("write", trace))
@@ -1635,7 +1635,7 @@ class App:
         self._label(jump, "Go to").pack(side="left", padx=(0, 6))
         self.e_goto = ttk.Entry(jump, textvariable=self.v_goto, width=9, font=self.f_code)
         self.e_goto.pack(side="left")
-        self.timeline = tk.Canvas(left, height=62, bg=BG, highlightthickness=0, cursor="hand2")
+        self.timeline = tk.Canvas(left, height=62, bg=BG, highlightthickness=0)
         self.timeline.pack(side="bottom", fill="x", pady=(10, 0))
         self.hover = None
         self.canvas = tk.Canvas(left, bg="black", highlightthickness=0, width=600, height=300)
